@@ -97,3 +97,22 @@ jobs:
         with:
           name: unit-results
           path: unit-results.xml
+
+  managed-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -e ".[dev,api]"
+      - run: python -m build
+      - run: python scripts/check_wheel.py
+      - run: python scripts/check_managed_runtime.py --junitxml=managed-results.xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: managed-runtime-results
+          path: managed-results.xml

@@ -190,11 +190,11 @@ class RoutingEnvironment:
     def _calculate_reward(self, action: RoutingAction, next_state: RoutingState) -> RoutingReward:
         """Calculate reward for the action."""
         # Latency reward (lower is better)
-        latency = self._get_latency(action.current_node, action.selected_peer)
+        latency = self._get_latency(self.current_state.current_node, action.selected_peer)
         latency_reward = max(0, 1.0 - latency / 1000)  # Normalize to 0-1
         
         # Bandwidth reward (higher is better)
-        bandwidth = self._get_bandwidth(action.current_node, action.selected_peer)
+        bandwidth = self._get_bandwidth(self.current_state.current_node, action.selected_peer)
         bandwidth_reward = min(1.0, bandwidth / 1000)  # Normalize to 0-1
         
         # Reliability reward (based on peer health)

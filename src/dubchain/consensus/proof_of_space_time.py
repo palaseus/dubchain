@@ -14,6 +14,8 @@ Key features:
 """
 
 import hashlib
+import secrets
+import uuid
 import random
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -64,12 +66,20 @@ class PlotManager:
         Returns:
             PoSpacePlot if creation successful, None otherwise
         """
-        if size_bytes < self.min_plot_size:
+        if type(size_bytes) is not int or size_bytes < self.min_plot_size:
             return None
 
-        plot_id = f"plot_{farmer_id}_{int(time.time())}"
-        plot_data = self._generate_plot_data(size_bytes)
-        plot_hash = hashlib.sha256(plot_data).hexdigest()
+        plot_id = f"plot_{uuid.uuid4().hex}"
+        # This research commitment is not a durable proof of retained space.
+        # Hash bounded CSPRNG chunks without a full-plot allocation or Python
+        # per-32-byte hashing overhead.
+        digest = hashlib.sha256()
+        remaining = size_bytes
+        while remaining:
+            chunk_size = min(remaining, 1024 * 1024)
+            digest.update(secrets.token_bytes(chunk_size))
+            remaining -= chunk_size
+        plot_hash = digest.hexdigest()
 
         plot = PoSpacePlot(
             plot_id=plot_id,
@@ -82,14 +92,9 @@ class PlotManager:
 
     def _generate_plot_data(self, size_bytes: int) -> bytes:
         """Generate plot data (simplified for demo)."""
-        # In a real implementation, this would generate actual plot data
-        # using cryptographic functions like Chia's plotting algorithm
-        data = bytearray()
-        for _ in range(size_bytes // 32):  # Generate in 32-byte chunks
-            chunk = hashlib.sha256(f"plot_data_{random.random()}".encode()).digest()
-            data.extend(chunk)
-
-        return bytes(data)
+        if type(size_bytes) is not int or size_bytes < 0:
+            raise ValueError("Invalid plot size")
+        return secrets.token_bytes(size_bytes)
 
     def verify_plot(self, plot: PoSpacePlot) -> bool:
         """

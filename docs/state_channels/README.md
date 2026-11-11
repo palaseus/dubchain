@@ -59,3 +59,27 @@ python -m pytest tests/unit/test_state_channels*.py tests/unit/test_network_chan
 See [network/channel contracts](../modules/network_channels.md),
 [regressions](../../tests/unit/test_network_channel_regressions.py) and
 [testing scope](../testing/README.md).
+
+## Local orchestration
+
+`ChannelManager` now serializes creation, opening, signed updates and local closure.
+It validates pinned keys before updates, keeps independent state snapshots, retains
+closed-channel information and isolates event handler failures. `STATE_UPDATED`
+is an alias of `UPDATED`. `ChannelConfig.max_state_updates` caps accepted sequences.
+Rejected operations produce bounded local audit records; they are not fraud proofs.
+
+`StateUpdate.nonce` defaults to zero and is included in its signature hash and
+serialized update. Adding the nonce changes channel update hashes; re-sign local
+proposals using this version. This does not change core transaction hashing.
+Conditional updates execute only after their signed target time.
+
+The manager refuses unsigned imports and dispute/settlement operations. No deployed
+contract address or resolved dispute is fabricated. A verified settlement backend
+remains required before exposing a channel settlement service.
+
+Dispute state evidence now requires a trusted prior state and pinned keys installed
+through `EvidenceValidator.register_channel_context`. Wire evidence carries the full
+signed update; its channel, sequence, hash and participants are checked together.
+Submitting malformed or cross-channel evidence leaves dispute records unchanged.
+Legacy field-shape checks and fabricated contract write acknowledgements were removed.
+Equal timestamps and different sequence numbers do not establish equivocation.

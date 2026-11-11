@@ -1,11 +1,6 @@
-"""
-Channel Manager - Orchestrates State Channel Operations
+"""Local orchestration of signed channels, snapshots, metrics and audit events.
 
-This module provides the main interface for managing state channels including:
-- Channel lifecycle management
-- Multi-party coordination
-- Integration with all security and dispute resolution components
-- Performance monitoring and optimization
+On-chain settlement and dispute adjudication are unavailable and fail explicitly.
 """
 
 import asyncio
@@ -19,6 +14,7 @@ from ..crypto.hashing import Hash, SHA256Hasher
 from ..crypto.signatures import PrivateKey, PublicKey, Signature
 from .channel_protocol import (
     ChannelCloseReason,
+    ChannelError,
     ChannelConfig,
     ChannelEvent,
     ChannelId,
@@ -98,543 +94,223 @@ class ChannelMetrics:
 
 
 class ChannelManager:
-    """Main manager for state channel operations."""
+    """Serialize local signed channel operations; settlement needs an adapter."""
 
-    def __init__(self, config: Optional[ChannelConfig] = None):
-        self.config = config or ChannelConfig()
+    def __init__(self, config=None, settlement_adapter=None):
+        from copy import deepcopy
+        import threading
 
-        # Core components
+        if settlement_adapter is not None:
+            raise ValueError("Settlement adapter integration is not implemented")
+        self.config = deepcopy(config or ChannelConfig())
         self.off_chain_manager = OffChainStateManager(self.config)
-        self.security_manager = SecurityManager(self.config)
-        # TODO: Implement actual contract deployment and address retrieval
-        # This would involve:
-        # 1. Deploying the state channel contract to the blockchain
-        # 2. Retrieving the deployed contract address
-        # 3. Verifying contract deployment success
-        # 4. Storing contract address in configuration
-        self.on_chain_contract = OnChainContract(self._get_contract_address())
-        self.dispute_manager = DisputeManager(self.on_chain_contract)
+        self.active_channels, self.channel_metrics, self.participant_channels = (
+            {},
+            {},
+            {},
+        )
+        self.event_handlers = {event: [] for event in ChannelEvent}
+        self.security_manager = ChannelAuditRegistry()
+        self.settlement_adapter = settlement_adapter
+        self._lock = threading.RLock()
 
-        # Channel management
-        self.active_channels: Dict[ChannelId, StateChannel] = {}
-        self.channel_metrics: Dict[ChannelId, ChannelMetrics] = {}
-        self.participant_channels: Dict[
-            str, Set[ChannelId]
-        ] = {}  # participant -> set of channels
-
-        # Event handling
-        self.event_handlers: Dict[ChannelEvent, List[callable]] = {}
-        self._initialize_event_handlers()
-
-        # Performance monitoring
-        self.performance_monitoring = True
-        self.monitoring_interval = 60  # seconds
-
-        # Async support
-        self.executor = None  # Will be initialized when needed
-
-    def _initialize_event_handlers(self) -> None:
-        """Initialize event handlers for all channel events."""
-        for event in ChannelEvent:
-            self.event_handlers[event] = []
+    def _snapshot(self, channel_id, channel):
+        self.off_chain_manager.states[str(channel_id)] = channel.get_latest_state()
 
     def create_channel(
-        self,
-        participants: List[str],
-        deposits: Dict[str, int],
-        participant_keys: Dict[str, PublicKey],
-        custom_config: Optional[ChannelConfig] = None,
-    ) -> Tuple[bool, Optional[ChannelId], List[str]]:
-        """Create a new state channel."""
-        try:
-            # Validate inputs
-            errors = []
+        self, participants, deposits, participant_keys, custom_config=None
+    ):
+        from copy import deepcopy
 
-            if len(participants) < 2:
-                errors.append("At least 2 participants required")
-
-            if len(participants) > self.config.max_participants:
-                errors.append(
-                    f"Too many participants: {len(participants)} > {self.config.max_participants}"
-                )
-
-            # Validate deposits
-            for participant in participants:
-                if participant not in deposits:
-                    errors.append(f"Missing deposit for {participant}")
-                elif deposits[participant] < self.config.min_deposit:
-                    errors.append(
-                        f"Deposit too small for {participant}: {deposits[participant]} < {self.config.min_deposit}"
-                    )
-
-            # Validate participant keys
-            for participant in participants:
-                if participant not in participant_keys:
-                    errors.append(f"Missing public key for {participant}")
-
-            if errors:
-                return False, None, errors
-
-            # Generate channel ID
+        with self._lock:
             channel_id = ChannelId.generate()
-
-            # Use custom config if provided
-            config = custom_config or self.config
-
-            # Create channel
-            channel = StateChannel(channel_id, config)
-
-            # Create channel state
-            success = channel.create_channel(participants, deposits, participant_keys)
-            if not success:
-                return False, None, ["Failed to create channel"]
-
-            # Register with off-chain manager
-            channel_state = channel.get_latest_state()
-            if channel_state:
-                self.off_chain_manager.state_cache[channel_id] = channel_state
-                # Initialize pending updates list
-                self.off_chain_manager.pending_updates[channel_id] = []
-
-            # Register with security manager
-            self.security_manager.get_channel_security(channel_id)
-
-            # Register with on-chain contract
-            self.on_chain_contract.register_channel(
-                channel_id, participants, deposits, config
-            )
-
-            # Track channel
+            channel = StateChannel(channel_id, deepcopy(custom_config or self.config))
+            try:
+                if not channel.create_channel(participants, deposits, participant_keys):
+                    return False, None, ["Invalid participants, keys or deposits"]
+            except (TypeError, ValueError, AttributeError) as error:
+                return False, None, [str(error)]
             self.active_channels[channel_id] = channel
             self.channel_metrics[channel_id] = ChannelMetrics(channel_id)
-
-            # Track participant channels
+            self._snapshot(channel_id, channel)
             for participant in participants:
-                if participant not in self.participant_channels:
-                    self.participant_channels[participant] = set()
-                self.participant_channels[participant].add(channel_id)
-
-            # Emit event
+                self.participant_channels.setdefault(participant, set()).add(channel_id)
             self._emit_event(ChannelEvent.CREATED, channel_id)
-
             return True, channel_id, []
 
-        except Exception as e:
-            return False, None, [f"Error creating channel: {str(e)}"]
-
-    def open_channel(self, channel_id: ChannelId) -> Tuple[bool, List[str]]:
-        """Open a channel for state updates."""
-        try:
-            if channel_id not in self.active_channels:
-                return False, ["Channel not found"]
-
-            channel = self.active_channels[channel_id]
-            success = channel.open_channel()
-
-            if success:
-                self._emit_event(ChannelEvent.OPENED, channel_id)
-                return True, []
-            else:
-                return False, ["Failed to open channel"]
-
-        except Exception as e:
-            return False, [f"Error opening channel: {str(e)}"]
-
-    def update_channel_state(
-        self,
-        channel_id: ChannelId,
-        update: StateUpdate,
-        participant_keys: Dict[str, PublicKey],
-    ) -> Tuple[bool, List[str]]:
-        """Update a channel state with comprehensive validation."""
-        start_time = time.time()
-
-        try:
-            if channel_id not in self.active_channels:
-                return False, ["Channel not found"]
-
-            channel = self.active_channels[channel_id]
-            channel_state = channel.get_latest_state()
-
-            if not channel_state:
-                return False, ["Channel state not found"]
-
-            # Security validation
-            (
-                security_valid,
-                security_events,
-            ) = self.security_manager.validate_channel_operation(
-                channel_id,
-                "state_update",
-                {
-                    "update": update,
-                    "channel_state": channel_state,
-                    "public_keys": participant_keys,
-                },
-            )
-
-            if not security_valid:
-                # Record security events
-                metrics = self.channel_metrics.get(channel_id)
-                if metrics:
-                    for event in security_events:
-                        metrics.record_security_event()
-
-                return False, [
-                    f"Security violation: {event.threat_type.value}"
-                    for event in security_events
-                ]
-
-            # Off-chain validation and update
-            success, errors = self.off_chain_manager.update_channel_state(
-                channel_id, update, participant_keys
-            )
-
-            if not success:
-                # Record failed update
-                metrics = self.channel_metrics.get(channel_id)
-                if metrics:
-                    metrics.update_failure()
-
-                return False, errors
-
-            # Update channel state to match off-chain state
-            updated_state = self.off_chain_manager.get_channel_state(channel_id)
-            if updated_state:
-                channel.state = updated_state
-
-            # Record successful update
-            update_time = time.time() - start_time
-            metrics = self.channel_metrics.get(channel_id)
-            if metrics:
-                volume = self._calculate_update_volume(update)
-                metrics.update_success(update_time, volume)
-
-            # Emit event
-            self._emit_event(ChannelEvent.STATE_UPDATED, channel_id)
-
+    def open_channel(self, channel_id):
+        with self._lock:
+            channel = self.active_channels.get(channel_id)
+            if channel is None or not channel.open_channel():
+                return False, ["Channel cannot be opened"]
+            self._snapshot(channel_id, channel)
+            self._emit_event(ChannelEvent.OPENED, channel_id)
             return True, []
 
-        except Exception as e:
-            # Record failed update
-            metrics = self.channel_metrics.get(channel_id)
-            if metrics:
-                metrics.update_failure()
-
-            return False, [f"Error updating channel: {str(e)}"]
-
-    def initiate_dispute(
-        self,
-        channel_id: ChannelId,
-        initiator: str,
-        reason: str,
-        evidence: Optional[Dict[str, Any]] = None,
-    ) -> Tuple[bool, Optional[str], List[str]]:
-        """Initiate a dispute resolution process."""
-        try:
-            if channel_id not in self.active_channels:
-                return False, None, ["Channel not found"]
-
-            # Create evidence if provided
-            dispute_evidence = None
-            if evidence:
-                dispute_evidence = DisputeEvidence(
-                    evidence_id=str(uuid.uuid4()),
-                    channel_id=channel_id,
-                    submitter=initiator,
-                    evidence_type=evidence.get("type", "general"),
-                    evidence_data=evidence,
-                    timestamp=int(time.time()),
-                )
-
-            # Initiate dispute
-            dispute_id = self.dispute_manager.initiate_dispute(
-                channel_id, initiator, reason, dispute_evidence
-            )
-
-            if dispute_id:
-                # Record dispute
-                metrics = self.channel_metrics.get(channel_id)
-                if metrics:
-                    metrics.record_dispute()
-
-                # Update channel status
-                channel = self.active_channels[channel_id]
-                channel.initiate_dispute(evidence or {})
-
-                # Emit event
-                self._emit_event(ChannelEvent.DISPUTE_INITIATED, channel_id)
-
-                return True, dispute_id, []
-            else:
-                return False, None, ["Failed to initiate dispute"]
-
-        except Exception as e:
-            return False, None, [f"Error initiating dispute: {str(e)}"]
-
-    def close_channel(
-        self,
-        channel_id: ChannelId,
-        reason: str = "cooperative",
-        final_state: Optional[ChannelState] = None,
-    ) -> Tuple[bool, List[str]]:
-        """Close a channel."""
-        try:
-            if channel_id not in self.active_channels:
+    def update_channel_state(self, channel_id, update, participant_keys):
+        with self._lock:
+            channel = self.active_channels.get(channel_id)
+            if channel is None:
                 return False, ["Channel not found"]
+            from copy import deepcopy
 
-            channel = self.active_channels[channel_id]
-
-            # Close the channel
-            close_reason = (
-                ChannelCloseReason.COOPERATIVE
-                if reason == "cooperative"
-                else ChannelCloseReason.DISPUTE
+            update = deepcopy(update)
+            started = time.monotonic()
+            metrics = self.channel_metrics[channel_id]
+            try:
+                if set(participant_keys) != set(channel.public_keys) or any(
+                    participant_keys[name].to_hex() != key.to_hex()
+                    for name, key in channel.public_keys.items()
+                ):
+                    raise ValueError("Participant public keys differ from pinned keys")
+                if update.sequence_number <= channel.state.sequence_number:
+                    raise ValueError("Replay or stale sequence number")
+                if update.sequence_number > channel.config.max_state_updates:
+                    raise ValueError("Channel update limit exceeded")
+                channel.update_state(update)
+            except (ValueError, TypeError, AttributeError, ChannelError) as error:
+                metrics.update_failure()
+                metrics.record_security_event()
+                self.security_manager.get_channel_security(channel_id).record(
+                    str(error)
+                )
+                return False, [str(error)]
+            self._snapshot(channel_id, channel)
+            volume = (
+                update.state_data.get("amount", 0)
+                if update.update_type != StateUpdateType.MULTI_PARTY
+                else sum(item["amount"] for item in update.state_data["transfers"])
             )
-            success = channel.close_channel(close_reason)
+            metrics.update_success(time.monotonic() - started, volume)
+            self._emit_event(ChannelEvent.UPDATED, channel_id)
+            return True, []
 
-            if success:
-                # Clean up resources
-                self._cleanup_channel(channel_id)
+    def close_channel(self, channel_id, reason="cooperative", final_state=None):
+        with self._lock:
+            channel = self.active_channels.get(channel_id)
+            if channel is None:
+                return False, ["Channel not found"]
+            if reason != "cooperative" or final_state is not None:
+                return False, ["Settlement requires a configured settlement adapter"]
+            if not channel.close_channel():
+                return False, ["Channel cannot be closed"]
+            self._snapshot(channel_id, channel)
+            del self.active_channels[channel_id]
+            for participant in channel.state.participants:
+                channels = self.participant_channels.get(participant, set())
+                channels.discard(channel_id)
+                if not channels:
+                    self.participant_channels.pop(participant, None)
+            self._emit_event(ChannelEvent.CLOSED, channel_id)
+            return True, []
 
-                # Emit events
-                self._emit_event(ChannelEvent.CLOSING, channel_id)
-                self._emit_event(ChannelEvent.CLOSED, channel_id)
+    def initiate_dispute(self, channel_id, initiator, reason, evidence=None):
+        # Never fabricate a deployed contract or successful on-chain dispute.
+        return False, None, ["No verified settlement adapter configured"]
 
-                return True, []
-            else:
-                return False, ["Failed to close channel"]
+    def get_channel_info(self, channel_id):
+        from copy import deepcopy
 
-        except Exception as e:
-            return False, [f"Error closing channel: {str(e)}"]
-
-    def get_channel_info(self, channel_id: ChannelId) -> Optional[Dict[str, Any]]:
-        """Get comprehensive information about a channel."""
-        if channel_id not in self.active_channels:
-            # Try to get info from off-chain manager for closed channels
+        with self._lock:
             state = self.off_chain_manager.get_channel_state(channel_id)
-            if state:
-                return {
-                    "channel_id": channel_id.value,
-                    "status": state.status.value,
-                    "sequence_number": state.sequence_number,
-                    "participants": state.participants,
-                    "balances": state.balances,
-                    "deposits": state.deposits,
-                    "created_at": state.created_at,
-                    "opened_at": state.opened_at,
-                    "closed_at": state.closed_at,
-                    "close_reason": state.close_reason.value
-                    if state.close_reason
-                    else None,
-                }
-            return None
+            if state is None:
+                return None
+            info = state.to_dict()
+            info.update(
+                opened_at=state.opened_at,
+                closed_at=state.closed_at,
+                close_reason=state.close_reason.value if state.close_reason else None,
+            )
+            info["total_balances"] = sum(state.balances.values())
+            info["total_deposits"] = sum(state.deposits.values())
+            info["metrics"] = self.channel_metrics[channel_id].to_dict()
+            return deepcopy(info)
 
-        channel = self.active_channels[channel_id]
-        metrics = self.channel_metrics.get(channel_id)
+    def get_channel_metrics(self, channel_id):
+        from copy import deepcopy
 
-        info = channel.get_channel_info()
-        if metrics:
-            info["metrics"] = metrics.to_dict()
+        with self._lock:
+            return deepcopy(self.channel_metrics.get(channel_id))
 
-        # Add security information
-        security = self.security_manager.get_channel_security(channel_id)
-        info["security_events"] = len(security.security_events)
-        info["fraud_proofs"] = len(security.fraud_proofs)
+    def get_participant_channels(self, participant):
+        with self._lock:
+            return list(self.participant_channels.get(participant, ()))
 
-        # Add dispute information
-        disputes = self.dispute_manager.contract.get_channel_disputes(channel_id)
-        info["disputes"] = len(disputes)
-        info["active_disputes"] = len(
-            [
-                d
-                for d in disputes
-                if d.status.value in ["pending", "evidence_period", "challenge_period"]
-            ]
-        )
+    def add_event_handler(self, event, handler):
+        with self._lock:
+            self.event_handlers[event].append(handler)
 
-        return info
+    def remove_event_handler(self, event, handler):
+        with self._lock:
+            if handler in self.event_handlers[event]:
+                self.event_handlers[event].remove(handler)
 
-    def get_participant_channels(self, participant: str) -> List[ChannelId]:
-        """Get all channels for a participant."""
-        return list(self.participant_channels.get(participant, set()))
+    def _emit_event(self, event, channel_id):
+        import logging
 
-    def get_channel_metrics(self, channel_id: ChannelId) -> Optional[ChannelMetrics]:
-        """Get metrics for a channel."""
-        return self.channel_metrics.get(channel_id)
-
-    def get_global_metrics(self) -> Dict[str, Any]:
-        """Get global metrics across all channels."""
-        total_channels = len(self.active_channels)
-        total_updates = sum(m.total_updates for m in self.channel_metrics.values())
-        total_volume = sum(m.total_volume for m in self.channel_metrics.values())
-        total_security_events = sum(
-            m.security_events for m in self.channel_metrics.values()
-        )
-        total_disputes = sum(
-            m.disputes_initiated for m in self.channel_metrics.values()
-        )
-
-        # Calculate average success rate
-        success_rates = [m.get_success_rate() for m in self.channel_metrics.values()]
-        average_success_rate = (
-            sum(success_rates) / len(success_rates) if success_rates else 0
-        )
-
-        # Calculate average update time
-        update_times = [
-            m.average_update_time
-            for m in self.channel_metrics.values()
-            if m.average_update_time > 0
-        ]
-        average_update_time = (
-            sum(update_times) / len(update_times) if update_times else 0
-        )
-
-        return {
-            "total_channels": total_channels,
-            "total_updates": total_updates,
-            "total_volume": total_volume,
-            "total_security_events": total_security_events,
-            "total_disputes": total_disputes,
-            "average_success_rate": average_success_rate,
-            "average_update_time": average_update_time,
-            "security_statistics": self.security_manager.get_global_security_statistics(),
-            "dispute_statistics": self.dispute_manager.get_dispute_statistics(),
-        }
-
-    def add_event_handler(self, event: ChannelEvent, handler: callable) -> None:
-        """Add an event handler."""
-        self.event_handlers[event].append(handler)
-
-    def remove_event_handler(self, event: ChannelEvent, handler: callable) -> None:
-        """Remove an event handler."""
-        if handler in self.event_handlers[event]:
-            self.event_handlers[event].remove(handler)
-
-    def _emit_event(self, event: ChannelEvent, channel_id: ChannelId) -> None:
-        """Emit an event to all registered handlers."""
-        for handler in self.event_handlers[event]:
+        for handler in tuple(self.event_handlers[event]):
             try:
                 handler(event, channel_id)
-            except Exception as e:
-                print(f"Error in event handler for {event}: {e}")
+            except Exception:
+                logging.getLogger(__name__).exception("Channel event handler failed")
 
-    def _calculate_update_volume(self, update: StateUpdate) -> int:
-        """Calculate the volume of a state update."""
-        if update.update_type == StateUpdateType.TRANSFER:
-            return update.state_data.get("amount", 0)
-        elif update.update_type == StateUpdateType.MULTI_PARTY:
-            transfers = update.state_data.get("transfers", [])
-            return sum(transfer.get("amount", 0) for transfer in transfers)
-        return 0
+    def export_channel_state(self, channel_id):
+        with self._lock:
+            return self.off_chain_manager.export_state(channel_id)
 
-    def _cleanup_channel(self, channel_id: ChannelId) -> None:
-        """Clean up resources for a closed channel."""
-        # Remove from active channels
-        if channel_id in self.active_channels:
-            del self.active_channels[channel_id]
+    def import_channel_state(self, state_data):
+        # Imported state lacks pinned participant keys: never activate it.
+        return False
 
-        # Clean up off-chain state
-        self.off_chain_manager.cleanup_channel(channel_id)
+    def get_global_metrics(self):
+        with self._lock:
+            return {
+                "total_channels": len(self.active_channels),
+                "total_updates": sum(
+                    m.total_updates for m in self.channel_metrics.values()
+                ),
+                "total_volume": sum(
+                    m.total_volume for m in self.channel_metrics.values()
+                ),
+                "total_security_events": sum(
+                    m.security_events for m in self.channel_metrics.values()
+                ),
+            }
 
-        # Remove from participant tracking
-        participants_to_remove = []
-        for participant, channels in self.participant_channels.items():
-            channels.discard(channel_id)
-            if not channels:
-                participants_to_remove.append(participant)
-
-        for participant in participants_to_remove:
-            del self.participant_channels[participant]
-
-    async def monitor_channels(self) -> None:
-        """Monitor all channels for timeouts, disputes, and security issues."""
-        while self.performance_monitoring:
-            try:
-                # Monitor disputes
-                self.dispute_manager.monitor_disputes()
-
-                # Monitor security
-                self.security_manager.monitor_security()
-
-                # Check for expired channels
-                current_time = int(time.time())
-                expired_channels = []
-
-                for channel_id, channel in self.active_channels.items():
-                    channel_state = channel.get_latest_state()
-                    if channel_state:
-                        # Check if channel has expired
-                        if self.config.enable_timeout_mechanism:
-                            time_since_last = (
-                                current_time - channel_state.last_update_timestamp
-                            )
-                            if (
-                                time_since_last > self.config.timeout_blocks * 12
-                            ):  # Assume 12s per block
-                                expired_channels.append(channel_id)
-
-                # Handle expired channels
-                for channel_id in expired_channels:
-                    channel = self.active_channels[channel_id]
-                    channel.expire_channel()
-                    self._cleanup_channel(channel_id)
-                    self._emit_event(ChannelEvent.EXPIRED, channel_id)
-
-                # Sleep for monitoring interval
-                await asyncio.sleep(self.monitoring_interval)
-
-            except Exception as e:
-                print(f"Error in channel monitoring: {e}")
-                await asyncio.sleep(self.monitoring_interval)
-
-    def start_monitoring(self) -> None:
-        """Start the monitoring loop."""
-        if not self.executor:
-            self.executor = asyncio.new_event_loop()
-
-        # Run monitoring in background
-        asyncio.create_task(self.monitor_channels())
-
-    def stop_monitoring(self) -> None:
-        """Stop the monitoring loop."""
-        self.performance_monitoring = False
-        if self.executor:
-            self.executor.close()
-            self.executor = None
-
-    def export_channel_state(self, channel_id: ChannelId) -> Optional[Dict[str, Any]]:
-        """Export channel state for backup."""
-        if channel_id not in self.active_channels:
-            return None
-
-        return self.off_chain_manager.export_state(channel_id)
-
-    def import_channel_state(self, state_data: Dict[str, Any]) -> bool:
-        """Import channel state from backup."""
-        return self.off_chain_manager.import_state(state_data)
-
-    def _get_contract_address(self) -> str:
-        """
-        Get the deployed state channel contract address.
-
-        TODO: Implement actual contract address retrieval
-        This would involve:
-        1. Checking if contract is already deployed
-        2. Deploying contract if not found
-        3. Retrieving address from deployment transaction
-        4. Storing address in persistent storage
-        """
-        # For now, return a placeholder address
-        # In production, this would be the actual deployed contract address
-        return "0x" + "0" * 40
-
-    def get_channel_statistics(self) -> Dict[str, Any]:
-        """Get comprehensive channel statistics."""
+    def get_channel_statistics(self):
         return {
             "active_channels": len(self.active_channels),
             "total_participants": len(self.participant_channels),
             "global_metrics": self.get_global_metrics(),
             "config": self.config.to_dict(),
         }
+
+
+class ChannelAudit:
+    def __init__(self):
+        from collections import deque
+
+        self.security_events = deque(maxlen=1000)
+        self.fraud_proofs = ()
+
+    def record(self, reason):
+        self.security_events.append({"reason": reason, "timestamp": time.time()})
+
+    def get_security_events(self):
+        return [dict(event) for event in self.security_events]
+
+    def get_fraud_proofs(self):
+        # Operation counts and local alerts are not signed equivocation proofs.
+        return []
+
+    def detect_byzantine_behavior(self, participant, behavior_pattern):
+        self.record("Unverified behavioral report for " + str(participant))
+        return None
+
+
+class ChannelAuditRegistry:
+    def __init__(self):
+        self._channels = {}
+
+    def get_channel_security(self, channel_id):
+        return self._channels.setdefault(channel_id, ChannelAudit())

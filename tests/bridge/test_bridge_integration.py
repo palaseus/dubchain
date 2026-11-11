@@ -194,7 +194,7 @@ class TestBitcoinBridgeIntegration(unittest.TestCase):
                 }
             ]
             
-            utxos = self.client.get_utxos("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
+            utxos = asyncio.run(self.client.get_utxos("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"))
             self.assertIsInstance(utxos, list)
             self.assertEqual(len(utxos), 1)
             self.assertEqual(utxos[0].amount_satoshi, 100000)
@@ -231,7 +231,7 @@ class TestBitcoinBridgeIntegration(unittest.TestCase):
                 'witness_version': 0
             }
             
-            address_info = self.client.get_address_info("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
+            address_info = asyncio.run(self.client.get_address_info("tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"))
             self.assertTrue(address_info['iswitness'])
             self.assertEqual(address_info['witness_version'], 0)
     
@@ -244,10 +244,9 @@ class TestBitcoinBridgeIntegration(unittest.TestCase):
                 'descriptor': 'sh(multi(2,03abcdef...,03fedcba...))'
             }
             
-            multisig_info = self.client.create_multisig_address(
-                ["03abcdef...", "03fedcba..."],
-                2
-            )
+            from src.dubchain.crypto.signatures import PrivateKey
+            keys = [PrivateKey.generate().get_public_key().to_hex() for _ in range(2)]
+            multisig_info = asyncio.run(self.client.create_multisig_address(keys, 2))
             self.assertIn('address', multisig_info)
             self.assertIn('redeemScript', multisig_info)
 
@@ -290,14 +289,12 @@ class TestPolygonBridgeIntegration(unittest.TestCase):
             
             mock_web3.eth.contract.return_value = mock_contract
             
-            # Test deposit transaction
-            tx_data = self.client.create_deposit_transaction(
-                "0x742d35Cc6634C0532925a3b8D4C9db96C4b4d8b6",
-                1000000000000000000  # 1 MATIC
-            )
-            self.assertIn('to', tx_data)
-            self.assertIn('data', tx_data)
-    
+            # A Polygon RPC alone cannot construct an Ethereum root-chain deposit.
+            from src.dubchain.errors import ClientError
+            with self.assertRaises(ClientError):
+                self.client.create_deposit_transaction('0x'+'1'*40, 10**18)
+            mock_contract.functions.depositFor.assert_not_called()
+
     def test_zkevm_integration(self):
         """Test zkEVM integration."""
         with patch.object(self.client, 'zkevm_client') as mock_zkevm:
@@ -444,13 +441,12 @@ class TestUniversalBridgeIntegration(unittest.TestCase):
             'to_address': "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
         }
         
-        result = self.bridge.execute_cross_chain_transfer(transfer_request)
-        
-        self.assertIn('lock_tx_id', result)
-        self.assertIn('release_tx_id', result)
-        self.assertEqual(result['lock_tx_id'], "0xethereum_lock_tx")
-        self.assertEqual(result['release_tx_id'], "0xbitcoin_release_tx")
-    
+        from src.dubchain.errors import BridgeError
+        with self.assertRaises(BridgeError):
+            self.bridge.execute_cross_chain_transfer(transfer_request)
+        self.ethereum_client.lock_tokens.assert_not_called()
+        self.bitcoin_client.release_tokens.assert_not_called()
+
     def test_route_optimization(self):
         """Test route optimization."""
         # Mock route calculation
@@ -467,17 +463,10 @@ class TestUniversalBridgeIntegration(unittest.TestCase):
             }
         ]
         
-        best_route = self.bridge.find_optimal_route(
-            ChainType.ETHEREUM,
-            ChainType.BSC,
-            1000000000000000000
-        )
-        
-        self.assertIsInstance(best_route, dict)
-        self.assertIn('path', best_route)
-        self.assertIn('total_fee', best_route)
-        self.assertIn('estimated_time', best_route)
-    
+        from src.dubchain.errors import BridgeError
+        with self.assertRaises(BridgeError):
+            self.bridge.find_optimal_route(ChainType.ETHEREUM, ChainType.BSC, 10**18)
+
     def test_fraud_detection(self):
         """Test fraud detection."""
         # Mock suspicious transaction
@@ -500,113 +489,56 @@ class TestUniversalBridgeIntegration(unittest.TestCase):
 
 
 class TestBridgeValidatorNetworkIntegration(unittest.TestCase):
-    """Test bridge validator network integration."""
-    
+    """Exercise verified membership and ballots, not unsigned mock votes."""
+
     def setUp(self):
-        """Set up test fixtures."""
-        self.config = ValidatorConfig(
-            min_validators=3,
-            max_validators=10,
-            consensus_threshold=0.67,
-            slashing_percentage=0.1
-        )
+        from src.dubchain.crypto.signatures import PrivateKey
+        self.config = ValidatorConfig(min_stake=1,max_stake=100)
         self.validator_network = BridgeValidatorNetwork(self.config)
-    
+        self.keys = {f'validator-{i}':PrivateKey.generate() for i in range(4)}
+
+    def register(self):
+        for name,key in self.keys.items():
+            self.assertTrue(self.validator_network.register_validator(name,key.get_public_key().to_hex(),10))
+            self.assertTrue(self.validator_network.activate_validator(name))
+
     def test_network_initialization(self):
-        """Test validator network initialization."""
-        self.assertIsInstance(self.validator_network, BridgeValidatorNetwork)
-        self.assertIsInstance(self.validator_network.config, ValidatorConfig)
-    
+        self.assertEqual(self.validator_network.config,self.config)
+
     def test_validator_registration(self):
-        """Test validator registration."""
-        validator = Validator(
-            validator_id="validator_1",
-            public_key="0x1234567890abcdef",
-            stake_amount=1000000000000000000,
-            is_active=True
-        )
-        
-        self.validator_network.register_validator(validator)
-        
-        self.assertIn("validator_1", self.validator_network.validators)
-        self.assertEqual(self.validator_network.validators["validator_1"], validator)
-    
+        self.register()
+        self.assertEqual(len(self.validator_network.validator_manager.get_active_validators()),4)
+        self.assertFalse(self.validator_network.register_validator('invalid','0xmalicious',10))
+
     def test_consensus_mechanism(self):
-        """Test BFT consensus mechanism."""
-        # Register multiple validators
-        validators = [
-            Validator("validator_1", "0x1111", 1000000000000000000, True),
-            Validator("validator_2", "0x2222", 1000000000000000000, True),
-            Validator("validator_3", "0x3333", 1000000000000000000, True),
-            Validator("validator_4", "0x4444", 1000000000000000000, True)
-        ]
-        
-        for validator in validators:
-            self.validator_network.register_validator(validator)
-        
-        # Test consensus on a proposal
-        proposal = {
-            'proposal_id': 'proposal_1',
-            'transaction_id': '0x1234567890abcdef',
-            'action': 'approve_transfer',
-            'timestamp': time.time()
-        }
-        
-        # Mock validator votes
-        votes = {
-            'validator_1': True,
-            'validator_2': True,
-            'validator_3': False,
-            'validator_4': True
-        }
-        
-        consensus_result = self.validator_network.reach_consensus(proposal, votes)
-        
-        self.assertIsInstance(consensus_result, dict)
-        self.assertIn('approved', consensus_result)
-        self.assertIn('consensus_reached', consensus_result)
-        self.assertTrue(consensus_result['consensus_reached'])
-        self.assertTrue(consensus_result['approved'])
-    
+        self.register()
+        transaction = UniversalTransaction('tx','sender','recipient',1,TokenType.NATIVE,chain_type=ChainType.ETHEREUM)
+        pid = self.validator_network.propose_transaction(transaction,next(iter(self.keys)))
+        for index,(name,key) in enumerate(list(self.keys.items())[:3]):
+            message = self.validator_network.consensus.signing_message(pid,name,True)
+            self.assertTrue(self.validator_network.vote_on_proposal(pid,name,True,key.sign(message).to_hex()))
+            self.assertEqual(self.validator_network.consensus.get_proposal_status(pid)['consensus_reached'],index == 2)
+
     def test_slashing_mechanism(self):
-        """Test slashing mechanism for malicious validators."""
-        validator = Validator(
-            validator_id="malicious_validator",
-            public_key="0xmalicious",
-            stake_amount=1000000000000000000,
-            is_active=True
-        )
-        
-        self.validator_network.register_validator(validator)
-        
-        # Test slashing
-        slashing_result = self.validator_network.slash_validator(
-            "malicious_validator",
-            "double_spending"
-        )
-        
-        self.assertIsInstance(slashing_result, dict)
-        self.assertIn('slashed_amount', slashing_result)
-        self.assertIn('reason', slashing_result)
-        self.assertEqual(slashing_result['reason'], "double_spending")
-    
+        self.register()
+        name = next(iter(self.keys))
+        manager = self.validator_network.validator_manager
+        for _ in range(self.config.slashing_threshold):
+            manager.slash_validator(name,'operator-recorded violation')
+        self.assertFalse(manager.is_validator_active(name))
+        self.assertEqual(manager.get_validator_stake(name),10)  # No fictitious on-chain penalty.
+
     def test_emergency_pause(self):
-        """Test emergency pause mechanism."""
-        # Test emergency pause
-        pause_result = self.validator_network.emergency_pause("security_breach")
-        
-        self.assertIsInstance(pause_result, dict)
-        self.assertIn('paused', pause_result)
-        self.assertIn('reason', pause_result)
-        self.assertTrue(pause_result['paused'])
-        self.assertEqual(pause_result['reason'], "security_breach")
-        
-        # Test emergency unpause
-        unpause_result = self.validator_network.emergency_unpause()
-        
-        self.assertIsInstance(unpause_result, dict)
-        self.assertIn('paused', unpause_result)
-        self.assertFalse(unpause_result['paused'])
+        self.register()
+        manager = self.validator_network.emergency_manager
+        for name,key in list(self.keys.items())[:3]:
+            message = manager.signing_message(name,'pause','incident')
+            self.assertTrue(self.validator_network.request_emergency_pause(name,'incident',key.sign(message).to_hex()))
+        self.assertTrue(manager.is_emergency_paused())
+        for name,key in list(self.keys.items())[:3]:
+            message = manager.signing_message(name,'resume')
+            self.assertTrue(self.validator_network.request_emergency_resume(name,key.sign(message).to_hex()))
+        self.assertFalse(manager.is_emergency_paused())
 
 
 class TestAtomicSwapIntegration(unittest.TestCase):
@@ -619,33 +551,39 @@ class TestAtomicSwapIntegration(unittest.TestCase):
     def test_swap_proposal_creation(self):
         """Test atomic swap proposal creation."""
         proposal = SwapProposal(
-            swap_id="swap_123",
+            proposal_id="swap_123",
             initiator="0x742d35Cc6634C0532925a3b8D4C9db96C4b4d8b6",
             counterparty="0x8ba1f109551bD432803012645Hac136c",
-            initiator_chain=ChainType.ETHEREUM,
-            counterparty_chain=ChainType.BITCOIN,
-            initiator_amount=1000000000000000000,
-            counterparty_amount=0.05,
-            timeout_duration=3600,
-            status=SwapStatus.PENDING
+            source_chain=ChainType.ETHEREUM.value,
+            source_asset="ETH",
+            secret_hash="a"*64,
+            target_chain=ChainType.BITCOIN.value,
+            target_asset="BTC",
+            source_amount=1000000000000000000,
+            target_amount=5_000_000,
+            timeout=3600,
+            status=SwapStatus.PENDING.value
         )
         
         self.assertIsInstance(proposal, SwapProposal)
-        self.assertEqual(proposal.swap_id, "swap_123")
-        self.assertEqual(proposal.status, SwapStatus.PENDING)
+        self.assertEqual(proposal.proposal_id, "swap_123")
+        self.assertEqual(proposal.status, SwapStatus.PENDING.value)
     
     def test_swap_execution(self):
         """Test atomic swap execution."""
         proposal = SwapProposal(
-            swap_id="swap_456",
+            proposal_id="swap_456",
             initiator="0x742d35Cc6634C0532925a3b8D4C9db96C4b4d8b6",
             counterparty="0x8ba1f109551bD432803012645Hac136c",
-            initiator_chain=ChainType.ETHEREUM,
-            counterparty_chain=ChainType.BITCOIN,
-            initiator_amount=1000000000000000000,
-            counterparty_amount=0.05,
-            timeout_duration=3600,
-            status=SwapStatus.PENDING
+            source_chain=ChainType.ETHEREUM.value,
+            source_asset="ETH",
+            secret_hash="a"*64,
+            target_chain=ChainType.BITCOIN.value,
+            target_asset="BTC",
+            source_amount=1000000000000000000,
+            target_amount=5_000_000,
+            timeout=3600,
+            status=SwapStatus.PENDING.value
         )
         
         # Mock swap execution
@@ -655,19 +593,25 @@ class TestAtomicSwapIntegration(unittest.TestCase):
         self.assertIn('success', execution_result)
         self.assertIn('initiator_tx_id', execution_result)
         self.assertIn('counterparty_tx_id', execution_result)
+        self.assertFalse(execution_result['success'])
+        self.assertIsNone(execution_result['initiator_tx_id'])
+        self.assertIsNone(execution_result['counterparty_tx_id'])
     
     def test_swap_timeout(self):
         """Test atomic swap timeout handling."""
         proposal = SwapProposal(
-            swap_id="swap_789",
+            proposal_id="swap_789",
             initiator="0x742d35Cc6634C0532925a3b8D4C9db96C4b4d8b6",
             counterparty="0x8ba1f109551bD432803012645Hac136c",
-            initiator_chain=ChainType.ETHEREUM,
-            counterparty_chain=ChainType.BITCOIN,
-            initiator_amount=1000000000000000000,
-            counterparty_amount=0.05,
-            timeout_duration=1,  # 1 second timeout
-            status=SwapStatus.PENDING
+            source_chain=ChainType.ETHEREUM.value,
+            source_asset="ETH",
+            secret_hash="a"*64,
+            target_chain=ChainType.BITCOIN.value,
+            target_asset="BTC",
+            source_amount=1000000000000000000,
+            target_amount=5_000_000,
+            timeout=1,  # 1 second timeout
+            status=SwapStatus.PENDING.value
         )
         
         # Test timeout handling
@@ -676,6 +620,7 @@ class TestAtomicSwapIntegration(unittest.TestCase):
         self.assertIsInstance(timeout_result, dict)
         self.assertIn('timed_out', timeout_result)
         self.assertIn('refund_tx_id', timeout_result)
+        self.assertIsNone(timeout_result['refund_tx_id'])
 
 
 class TestCrossChainIntegration(unittest.TestCase):
@@ -713,13 +658,13 @@ class TestCrossChainIntegration(unittest.TestCase):
             'to_address': "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx"
         }
         
-        result = self.universal_bridge.execute_cross_chain_transfer(transfer_request)
-        
-        self.assertIn('lock_tx_id', result)
-        self.assertIn('release_tx_id', result)
-        self.ethereum_client.lock_tokens.assert_called_once()
-        self.bitcoin_client.release_tokens.assert_called_once()
-    
+        from src.dubchain.errors import BridgeError
+        with self.assertRaises(BridgeError):
+            self.universal_bridge.execute_cross_chain_transfer(transfer_request)
+        for client in (self.ethereum_client,self.bitcoin_client,self.polygon_client,self.bsc_client):
+            client.lock_tokens.assert_not_called()
+            client.release_tokens.assert_not_called()
+
     def test_polygon_to_bsc_transfer(self):
         """Test Polygon to BSC transfer."""
         # Mock chain operations
@@ -735,13 +680,13 @@ class TestCrossChainIntegration(unittest.TestCase):
             'to_address': "0x8ba1f109551bD432803012645Hac136c"
         }
         
-        result = self.universal_bridge.execute_cross_chain_transfer(transfer_request)
-        
-        self.assertIn('lock_tx_id', result)
-        self.assertIn('release_tx_id', result)
-        self.polygon_client.lock_tokens.assert_called_once()
-        self.bsc_client.release_tokens.assert_called_once()
-    
+        from src.dubchain.errors import BridgeError
+        with self.assertRaises(BridgeError):
+            self.universal_bridge.execute_cross_chain_transfer(transfer_request)
+        for client in (self.ethereum_client,self.bitcoin_client,self.polygon_client,self.bsc_client):
+            client.lock_tokens.assert_not_called()
+            client.release_tokens.assert_not_called()
+
     def test_multi_hop_transfer(self):
         """Test multi-hop transfer (Ethereum -> Polygon -> BSC)."""
         # Mock chain operations
@@ -760,30 +705,15 @@ class TestCrossChainIntegration(unittest.TestCase):
             'intermediate_chains': [ChainType.POLYGON]
         }
         
-        result = self.universal_bridge.execute_cross_chain_transfer(transfer_request)
-        
-        self.assertIn('lock_tx_id', result)
-        self.assertIn('release_tx_id', result)
-        self.assertIn('intermediate_txs', result)
-        
-        # Verify all operations were called
-        self.ethereum_client.lock_tokens.assert_called_once()
-        self.polygon_client.release_tokens.assert_called_once()
-        self.polygon_client.lock_tokens.assert_called_once()
-        self.bsc_client.release_tokens.assert_called_once()
-    
+        from src.dubchain.errors import BridgeError
+        with self.assertRaises(BridgeError):
+            self.universal_bridge.execute_cross_chain_transfer(transfer_request)
+        for client in (self.ethereum_client,self.bitcoin_client,self.polygon_client,self.bsc_client):
+            client.lock_tokens.assert_not_called()
+            client.release_tokens.assert_not_called()
+
     def test_transfer_with_validator_consensus(self):
         """Test transfer with validator consensus."""
-        # Register validators
-        validators = [
-            Validator("validator_1", "0x1111", 1000000000000000000, True),
-            Validator("validator_2", "0x2222", 1000000000000000000, True),
-            Validator("validator_3", "0x3333", 1000000000000000000, True)
-        ]
-        
-        for validator in validators:
-            self.validator_network.register_validator(validator)
-        
         # Mock chain operations
         self.ethereum_client.lock_tokens.return_value = "0xethereum_lock_tx"
         self.bitcoin_client.release_tokens.return_value = "0xbitcoin_release_tx"
@@ -798,11 +728,12 @@ class TestCrossChainIntegration(unittest.TestCase):
             'require_consensus': True
         }
         
-        result = self.universal_bridge.execute_cross_chain_transfer(transfer_request)
-        
-        self.assertIn('lock_tx_id', result)
-        self.assertIn('release_tx_id', result)
-        self.assertIn('consensus_result', result)
+        from src.dubchain.errors import BridgeError
+        with self.assertRaises(BridgeError):
+            self.universal_bridge.execute_cross_chain_transfer(transfer_request)
+        for client in (self.ethereum_client,self.bitcoin_client,self.polygon_client,self.bsc_client):
+            client.lock_tokens.assert_not_called()
+            client.release_tokens.assert_not_called()
 
 
 if __name__ == '__main__':

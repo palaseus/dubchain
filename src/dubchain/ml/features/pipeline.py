@@ -67,6 +67,11 @@ class FeatureConfig:
     n_components_pca: int = 50
     enable_feature_caching: bool = True
     cache_duration: float = 3600.0  # seconds
+    max_global_graph_nodes: int = 256
+
+    def __post_init__(self):
+        if type(self.max_global_graph_nodes) is not int or not 1 <= self.max_global_graph_nodes <= 10000:
+            raise ValueError("Global graph size budget must be between 1 and 10000")
 
 
 @dataclass
@@ -93,6 +98,7 @@ class TransactionFeatures:
 class NetworkFeatures:
     """Network-level features."""
     node_id: str
+    global_metrics_available: bool = False
     degree: int = 0
     betweenness_centrality: float = 0.0
     closeness_centrality: float = 0.0
@@ -129,6 +135,7 @@ class TemporalFeatures:
 class GraphFeatures:
     """Graph-based features."""
     node_id: str
+    global_metrics_available: bool = False
     in_degree: int = 0
     out_degree: int = 0
     total_degree: int = 0
@@ -171,18 +178,22 @@ class TransactionFeatureExtractor:
     
     def extract_features(self, transaction: UniversalTransaction) -> TransactionFeatures:
         """Extract transaction features."""
+        import math
+        identifier = getattr(transaction,'tx_hash',None) or getattr(transaction,'tx_id',None)
+        amount = getattr(transaction,'value',None)
+        if amount is None:
+            amount = getattr(transaction,'amount',None)
+        if not isinstance(identifier,str) or not identifier or not isinstance(amount,(int,float)) or isinstance(amount,bool) or not math.isfinite(amount) or amount < 0:
+            raise ValueError('Invalid transaction feature identity or amount')
         features = TransactionFeatures(
-            tx_id=transaction.tx_hash,
-            amount=float(transaction.value),
-            fee=0.0,  # UniversalTransaction doesn't have fee field
-            gas_price=float(transaction.gas_price) if transaction.gas_price else None,
-            gas_limit=transaction.gas_used,  # Use gas_used as gas_limit
-            nonce=0,  # UniversalTransaction doesn't have nonce
-            block_height=transaction.block_number,
-            confirmations=1,  # Default confirmations
-            timestamp=transaction.timestamp
-        )
-        
+            tx_id=identifier, amount=float(amount), fee=float(getattr(transaction,'fee',0)),
+            gas_price=getattr(transaction,'gas_price',None),
+            gas_limit=getattr(transaction,'gas_limit',None) or getattr(transaction,'gas_used',None),
+            nonce=getattr(transaction,'nonce',None),
+            block_height=getattr(transaction,'block_height',getattr(transaction,'block_number',None)),
+            confirmations=getattr(transaction,'confirmations',0),
+            timestamp=getattr(transaction,'timestamp',getattr(transaction,'created_at',None)))
+
         # Calculate derived features
         features.amount_log = np.log10(max(features.amount, 1))
         features.fee_ratio = features.fee / max(features.amount, 1)
@@ -209,39 +220,44 @@ class NetworkFeatureExtractor:
         if not NETWORKX_AVAILABLE:
             return NetworkFeatures(node_id=node_id)
         
-        # Build transaction graph
-        graph = self._build_transaction_graph(transactions)
-        
-        if node_id not in graph.nodes:
-            return NetworkFeatures(node_id=node_id)
-        
-        features = NetworkFeatures(node_id=node_id)
-        
-        try:
-            # Basic centrality measures
-            features.degree = graph.degree(node_id)
-            features.betweenness_centrality = nx.betweenness_centrality(graph)[node_id]
-            features.closeness_centrality = nx.closeness_centrality(graph)[node_id]
-            features.eigenvector_centrality = nx.eigenvector_centrality(graph)[node_id]
-            features.clustering_coefficient = nx.clustering(graph, node_id)
-            features.pagerank = nx.pagerank(graph)[node_id]
-            
-            # Clustering features
-            features.local_clustering = nx.clustering(graph, node_id)
-            features.global_clustering = nx.average_clustering(graph)
-            
-        except Exception as e:
-            logger.error(f"Failed to extract network features: {e}")
-        
-        return features
-    
+        node_id = getattr(node_id, 'address', node_id)
+        return self.extract_batch([node_id], self._build_transaction_graph(transactions))[0]
+
+    def extract_batch(self, node_ids, graph):
+        """Compute global metrics once; expose their absence above the size budget."""
+        global_metrics = len(graph) <= self.config.max_global_graph_nodes
+        metrics = {}
+        if global_metrics and graph:
+            metrics['betweenness_centrality'] = nx.betweenness_centrality(graph)
+            metrics['closeness_centrality'] = nx.closeness_centrality(graph)
+            metrics['pagerank'] = nx.pagerank(graph)
+            try:
+                metrics['eigenvector_centrality'] = nx.eigenvector_centrality(graph, max_iter=1000)
+            except nx.PowerIterationFailedConvergence:
+                global_metrics = False
+            metrics['clustering_coefficient'] = nx.clustering(graph)
+        results = []
+        for node_id in node_ids:
+            node_id = getattr(node_id, 'address', node_id)
+            feature = NetworkFeatures(node_id=node_id)
+            if node_id in graph:
+                feature.degree = graph.degree(node_id)
+                feature.global_metrics_available = global_metrics
+                for name, values in metrics.items():
+                    setattr(feature, name, values[node_id])
+                feature.local_clustering = feature.clustering_coefficient
+                if metrics:
+                    feature.global_clustering = sum(metrics['clustering_coefficient'].values()) / len(graph)
+            results.append(feature)
+        return results
+
     def _build_transaction_graph(self, transactions: List[UniversalTransaction]) -> nx.Graph:
         """Build transaction graph."""
         graph = nx.Graph()
         
         for tx in transactions:
-            from_addr = tx.from_address
-            to_addr = tx.to_address
+            from_addr = getattr(tx.from_address,'address',tx.from_address)
+            to_addr = getattr(tx.to_address,'address',tx.to_address)
             
             if from_addr not in graph.nodes:
                 graph.add_node(from_addr)
@@ -252,7 +268,7 @@ class NetworkFeatureExtractor:
                 graph.add_edge(from_addr, to_addr, weight=0)
             
             # Update edge weight
-            graph[from_addr][to_addr]['weight'] += tx.value
+            graph[from_addr][to_addr]['weight'] += getattr(tx,'value',getattr(tx,'amount',0))
         
         return graph
 
@@ -384,7 +400,10 @@ class GraphFeatureExtractor:
                                              for neighbor in graph.neighbors(node_id))
             
             # Triangle and square counts
-            features.triangle_count = len(list(nx.enumerate_all_cliques(graph.subgraph([node_id] + list(graph.neighbors(node_id))))))
+            features.triangle_count = nx.triangles(graph, node_id)
+            if len(graph) > self.config.max_global_graph_nodes:
+                return features
+            features.global_metrics_available = True
             
             # Community detection
             try:
@@ -512,40 +531,36 @@ class FeaturePipeline:
                     tx_features.append(tx_feat)
                 features['transaction'] = tx_features
             
+            graph = self.network_extractor._build_transaction_graph(transactions) if NETWORKX_AVAILABLE and (self.config.enable_network_features or self.config.enable_graph_features) else None
             # Network features
             if self.config.enable_network_features:
-                network_features = []
-                for tx in transactions:
-                    net_feat = self.network_extractor.extract_features(
-                        tx.from_address, transactions
-                    )
-                    network_features.append(net_feat)
-                features['network'] = network_features
-            
+                features['network'] = (self.network_extractor.extract_batch(
+                    [tx.from_address for tx in transactions], graph) if graph is not None else
+                    [NetworkFeatures(node_id=getattr(tx.from_address, 'address', tx.from_address)) for tx in transactions])
+
             # Temporal features
             if self.config.enable_temporal_features:
                 temporal_features = []
                 for tx in transactions:
                     temp_feat = self.temporal_extractor.extract_features(
-                        tx.created_at, historical_data or []
+                        getattr(tx, 'created_at', getattr(tx, 'timestamp', None)), historical_data or []
                     )
                     temporal_features.append(temp_feat)
                 features['temporal'] = temporal_features
             
             # Graph features
             if self.config.enable_graph_features and NETWORKX_AVAILABLE:
-                graph = self.network_extractor._build_transaction_graph(transactions)
                 graph_features = []
                 for tx in transactions:
                     graph_feat = self.graph_extractor.extract_features(
-                        tx.from_address.address, graph
+                        getattr(tx.from_address, 'address', tx.from_address), graph
                     )
                     graph_features.append(graph_feat)
                 features['graph'] = graph_features
             
             # Statistical features
             if self.config.enable_statistical_features:
-                amounts = [tx.amount for tx in transactions]
+                amounts = [getattr(tx, 'amount', getattr(tx, 'value', None)) for tx in transactions]
                 stat_feat = self.statistical_extractor.extract_features(amounts)
                 features['statistical'] = stat_feat
             

@@ -29,3 +29,22 @@ establish a passing performance/stress/hardware suite.
 - [Budget targets](PERFORMANCE_BUDGETS.md)
 - [Current optimization scope](PERFORMANCE_OPTIMIZATION_SUMMARY.md)
 - [Testing](../testing/README.md)
+
+## Batch features and profiling
+
+The CPU feature pipeline accepts both ML and bridge transaction objects. It
+builds the transaction graph once per batch and calculates network centralities
+once for that graph. `FeatureConfig.max_global_graph_nodes` defaults to 256.
+Above that budget, expensive network and graph metrics are omitted and
+`global_metrics_available` is false on each result. Degree and weighted degree
+remain available. Consumers must check that flag before interpreting default
+values as measured global statistics. Triangle counts count actual triangles.
+
+Bayesian fitting uses numeric parameter vectors normalized to their configured
+bounds. Search budgets remain explicit through `ParameterConfig`; neural models
+still require their optional dependencies. Heuristic routing and topology outputs
+are research suggestions, and do not alter managed ledger consensus settings.
+
+Memory profiling releases tracing that it owns when the last session finishes,
+including exceptional exits. Existing external tracing is preserved, snapshots
+are released after analysis, and reported peak allocation sizes are bytes.

@@ -699,7 +699,9 @@ class TestPerformanceIntegration(PerformanceTestBase):
         # Setup
         manager = OptimizationManager()
         profiler = PerformanceProfiler(ProfilingConfig(output_directory="test_profiling_artifacts"))
-        benchmark = Microbenchmark(BenchmarkConfig(output_directory="test_benchmark_results"))
+        benchmark = Microbenchmark(BenchmarkConfig(
+            output_directory="test_benchmark_results", min_iterations=5,
+            max_iterations=10, max_duration=0.2))
         monitor = PerformanceMonitor()
         
         # Test function
@@ -739,6 +741,7 @@ class TestPerformanceIntegration(PerformanceTestBase):
         baseline_config = BenchmarkConfig(
             baseline_file="test_baseline.json",
             output_directory="test_benchmark_results",
+            min_iterations=5, max_iterations=10, max_duration=0.2,
         )
         
         baseline_benchmark = Microbenchmark(baseline_config)

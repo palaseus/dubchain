@@ -411,8 +411,10 @@ class TestNetworkPartitionAttacks:
         success, dispute_id, errors = self.manager.initiate_dispute(
             channel_id, "alice", "Network partition preventing consensus"
         )
-        assert success is True
-        assert dispute_id is not None
+        assert success is False
+        assert dispute_id is None
+        assert errors
+        assert self.manager.get_channel_info(channel_id)['sequence_number'] == 0
 
 
 class TestStateManipulationAttacks:
@@ -601,26 +603,13 @@ class TestFraudDetection:
             if not success:
                 break  # Stop if update fails
         
-        # Check for fraud proofs (if security manager exists)
-        if hasattr(self.manager, 'security_manager'):
-            security = self.manager.security_manager.get_channel_security(channel_id)
-            fraud_proofs = security.get_fraud_proofs()
-            
-            # Should have generated fraud proofs for suspicious behavior if fraud detection is implemented
-            if len(fraud_proofs) > 0:
-                assert len(fraud_proofs) > 0
-            else:
-                # If no fraud proofs, just verify the test completed
-                assert True
-            
-            # Check for security events
-            security_events = security.get_security_events()
-            # Security events may or may not be generated depending on implementation
-            assert hasattr(security_events, '__len__')
-        else:
-            # If no security manager, just verify the test completed
-            assert True
-    
+        # Valid, fully signed transfers are not fraud merely because they are rapid.
+        security = self.manager.security_manager.get_channel_security(channel_id)
+        assert security.get_fraud_proofs() == []
+        info = self.manager.get_channel_info(channel_id)
+        assert info['sequence_number'] == 20
+        assert info['balances'] == {participants[0]:deposits[participants[0]]-2000, participants[1]:deposits[participants[1]]+2000}
+
     def test_byzantine_behavior_detection(self):
         """Test detection of Byzantine behavior patterns."""
         # Create Byzantine participant
@@ -651,9 +640,10 @@ class TestFraudDetection:
         fraud_proof = security.detect_byzantine_behavior(byzantine.name, behavior_pattern)
         
         # Should detect Byzantine behavior
-        assert fraud_proof is not None
-        assert fraud_proof.fraud_type == SecurityThreat.BYZANTINE_BEHAVIOR
-        assert fraud_proof.violator == byzantine.name
+        # Unauthenticated counters do not prove equivocation or authorize penalties.
+        assert fraud_proof is None
+        assert security.get_fraud_proofs() == []
+        assert security.get_security_events()
 
 
 if __name__ == "__main__":

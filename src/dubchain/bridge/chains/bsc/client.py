@@ -9,6 +9,8 @@ This module provides comprehensive BSC integration including:
 - Testnet support
 """
 
+from ..evm_queries import EVMTokenQueries
+
 import asyncio
 import json
 import time
@@ -181,7 +183,7 @@ class BSCGasPriceOracle:
         )
 
 
-class BSCClient:
+class BSCClient(EVMTokenQueries):
     """BSC Web3 client with fast confirmation support."""
     
     def __init__(self, config: BSCConfig):
@@ -209,15 +211,8 @@ class BSCClient:
             if self.config.enable_poa_middleware:
                 self.web3.middleware_onion.inject(geth_poa_middleware, layer=0)
             
-            # Test connection
-            if not self.web3.is_connected():
-                raise RuntimeError("Failed to connect to BSC node")
-            
-            # Verify chain ID
-            actual_chain_id = self.web3.eth.chain_id
-            if actual_chain_id != chain_id:
-                logger.warning(f"Chain ID mismatch. Expected {chain_id}, got {actual_chain_id}")
-            
+            # Provider construction performs no network I/O. Probe connectivity
+            # explicitly so creating a client cannot block or leak endpoint errors.
             self._initialized = True
             logger.info(f"BSC client initialized for {'testnet' if self.config.use_testnet else 'mainnet'}")
             

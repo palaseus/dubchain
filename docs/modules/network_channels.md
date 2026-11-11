@@ -39,7 +39,7 @@ under explicit `Legacy*` names. They are separate interfaces.
 ChannelConfig())` implements a local signed balance ledger. Create it with
 participant IDs, integer deposits and pinned public keys, then open it. Each
 `StateUpdate` signs a domain-separated canonical JSON hash binding the channel,
-participant list, sequence, timestamp, update type and transfer data. Updates
+participant list, sequence, timestamp, nonce, update type and transfer data. Updates
 must advance exactly one sequence, conserve deposits and carry the configured
 signature quorum plus signatures from every debited participant. Invalid updates
 leave balances unchanged. Conditional time transfers cannot execute before their
@@ -50,8 +50,9 @@ public keys. Its local state objects are mutable; expose snapshots rather than
 sharing this manager across a trust boundary. Unsigned advanced states and redistributed or underfunded genesis states cannot be
 imported, and remote conflict candidates are not automatically adopted. The
 previous payment-record channel model and related helpers remain available under
-`Legacy*` names. Older orchestration/dispute/security modules are not yet
-integrated with this signed update API. Close/freeze/expire are local lifecycle
+`Legacy*` names. The local `ChannelManager` serializes validated updates using pinned keys and
+records bounded audit events. Dispute evidence requires trusted prior state and
+actual signatures; on-chain adjudication still requires a settlement backend. Close/freeze/expire are local lifecycle
 markers, not on-chain settlement, adjudication or verified block-height expiry.
 
 Verification:
@@ -64,3 +65,18 @@ The regression module includes actual localhost TCP framing, oversized frame
 rejection, destination delivery, bounded gossip storage, signed-update tampering,
 replay, wrong-key rejection and an unsigned-majority debit attempt. These tests
 are not a production security audit or a distributed interoperability test.
+
+## Managed TLS replication
+
+The [managed runtime](../../deploy/README.md) uses
+`network.tls_transport.TLSMessageServer` and `SecureConnection`, independently of
+legacy plaintext peer and gossip interfaces. It enforces mutual TLS 1.3,
+hostname verification, explicit certificate pins, network identity, frame limits,
+connection admission before TLS negotiation, and handshake/read/write deadlines.
+
+`network.replication.synchronize` imports bounded batches of complete signed
+blocks from a pinned publisher. Every block is locally validated and committed
+before acknowledgement. Divergent histories, publisher rollback, untrusted peers
+and unauthorized peer mutation fail closed. Followers expose read-only HTTP
+routes and lose readiness when synchronization fails. This is an enrolled,
+single-publisher deployment profile with manual fenced failover.

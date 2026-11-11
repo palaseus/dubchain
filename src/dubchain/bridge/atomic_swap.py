@@ -9,7 +9,10 @@ import hashlib
 import json
 import secrets
 import time
-from dataclasses import dataclass, field
+import threading
+from copy import deepcopy
+from functools import wraps
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Set, Tuple
 from enum import Enum
 
@@ -23,7 +26,7 @@ from .bridge_types import (
 
 class SwapStatus(Enum):
     """Atomic swap status."""
-    
+
     PENDING = "pending"
     ACCEPTED = "accepted"
     COMPLETED = "completed"
@@ -51,7 +54,7 @@ class SwapProposal:
     created_at: float = field(default_factory=time.time)
     accepted_at: Optional[float] = None
     completed_at: Optional[float] = None
-    secret: Optional[str] = None
+    secret: Optional[str] = field(default=None, repr=False)
     initiator_tx_hash: Optional[str] = None
     counterparty_tx_hash: Optional[str] = None
 
@@ -61,11 +64,30 @@ class SwapProposal:
 
     def calculate_hash(self) -> str:
         """Calculate proposal hash."""
-        data_string = f"{self.proposal_id}{self.initiator}{self.counterparty}{self.source_amount}{self.target_amount}{self.created_at}"
-        return hashlib.sha256(data_string.encode()).hexdigest()
+        terms = {
+            name: getattr(self, name)
+            for name in (
+                "proposal_id",
+                "initiator",
+                "counterparty",
+                "source_chain",
+                "target_chain",
+                "source_asset",
+                "target_asset",
+                "source_amount",
+                "target_amount",
+                "secret_hash",
+                "timeout",
+                "created_at",
+            )
+        }
+        payload = json.dumps(
+            terms, sort_keys=True, separators=(",", ":"), allow_nan=False
+        ).encode()
+        return hashlib.sha256(b"DUBCHAIN-SWAP-PROPOSAL-1\0" + payload).hexdigest()
 
-    def to_dict(self) -> Dict[str, Any]:
-        """Convert to dictionary."""
+    def to_dict(self, include_secret=False) -> Dict[str, Any]:
+        """Export public terms; reveal secret material only by explicit request."""
         return {
             "proposal_id": self.proposal_id,
             "initiator": self.initiator,
@@ -82,7 +104,7 @@ class SwapProposal:
             "created_at": self.created_at,
             "accepted_at": self.accepted_at,
             "completed_at": self.completed_at,
-            "secret": self.secret,
+            "secret": self.secret if include_secret else None,
             "initiator_tx_hash": self.initiator_tx_hash,
             "counterparty_tx_hash": self.counterparty_tx_hash,
         }
@@ -154,7 +176,10 @@ class SwapValidator:
     def validate_proposal(self, proposal: SwapProposal) -> bool:
         """Validate swap proposal."""
         # Check basic requirements
-        if proposal.source_amount <= 0 or proposal.target_amount <= 0:
+        if any(
+            type(value) is not int or not 0 < value < 2**256
+            for value in (proposal.source_amount, proposal.target_amount)
+        ):
             return False
 
         if proposal.source_chain == proposal.target_chain:
@@ -164,13 +189,17 @@ class SwapValidator:
             return False
 
         # Check timeout
-        if proposal.timeout <= 0:
+        if type(proposal.timeout) is not int or proposal.timeout <= 0:
             return False
 
         # Check secret hash format
-        if not proposal.secret_hash or len(proposal.secret_hash) != 64:
+        if not isinstance(proposal.secret_hash, str) or len(proposal.secret_hash) != 64:
             return False
-
+        try:
+            if len(bytes.fromhex(proposal.secret_hash)) != 32:
+                return False
+        except ValueError:
+            return False
         return True
 
     def validate_secret(self, secret: str, secret_hash: str) -> bool:
@@ -197,11 +226,60 @@ class SwapValidator:
         return True
 
 
+@dataclass(frozen=True)
+class LockReceipt:
+    """Result of a trusted backend verifying an on-chain HTLC, not wire claims."""
+
+    proposal_hash: str
+    party: str
+    tx_hash: str
+    chain: str
+    asset: str
+    amount: int
+    recipient: str
+    secret_hash: str
+    refund_timestamp: int
+    confirmations: int
+
+
+@dataclass(frozen=True)
+class SettlementReceipt:
+    proposal_hash: str
+    initiator_redemption: str
+    counterparty_redemption: str
+    secret_hash: str
+
+
+def _valid_tx_hash(value):
+    if not isinstance(value, str):
+        return False
+    value = value.removeprefix("0x")
+    try:
+        return len(value) == 64 and len(bytes.fromhex(value)) == 32
+    except ValueError:
+        return False
+
+
+def _serialized(method):
+    @wraps(method)
+    def invoke(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return invoke
+
+
 class AtomicSwap:
     """Atomic swap implementation."""
 
-    def __init__(self):
-        """Initialize atomic swap system."""
+    def __init__(self, verification_backend=None, min_confirmations=6):
+        """Backend must independently verify HTLC terms and chain finality."""
+        if type(min_confirmations) is not int or min_confirmations < 1:
+            raise ValueError("Positive confirmation threshold required")
+        self.verification_backend = verification_backend
+        self.min_confirmations = min_confirmations
+        self._lock = threading.RLock()
+        self._receipts = {}
         self.proposals: Dict[str, SwapProposal] = {}
         self.executions: Dict[str, SwapExecution] = {}
         self.validator = SwapValidator()
@@ -212,6 +290,7 @@ class AtomicSwap:
             "swaps_failed": 0,
         }
 
+    @_serialized
     def create_proposal(
         self,
         initiator: str,
@@ -255,6 +334,7 @@ class AtomicSwap:
 
         return proposal
 
+    @_serialized
     def accept_proposal(
         self, proposal_id: str, counterparty: str
     ) -> Optional[SwapExecution]:
@@ -284,6 +364,7 @@ class AtomicSwap:
 
         return execution
 
+    @_serialized
     def lock_funds(self, proposal_id: str, party: str, tx_hash: str) -> bool:
         """Lock funds for atomic swap."""
         if proposal_id not in self.proposals or proposal_id not in self.executions:
@@ -301,6 +382,57 @@ class AtomicSwap:
             proposal.status = "expired"
             return False
 
+        if (
+            self.verification_backend is None
+            or proposal.is_expired()
+            or not _valid_tx_hash(tx_hash)
+        ):
+            return False
+        if party not in {proposal.initiator, proposal.counterparty}:
+            return False
+        if party in self._receipts.get(proposal_id, {}):
+            return False
+        try:
+            receipt = self.verification_backend.verify_lock(
+                deepcopy(proposal), party, tx_hash
+            )
+            initiator = party == proposal.initiator
+            chain = proposal.source_chain if initiator else proposal.target_chain
+            asset = proposal.source_asset if initiator else proposal.target_asset
+            amount = proposal.source_amount if initiator else proposal.target_amount
+            recipient = proposal.counterparty if initiator else proposal.initiator
+            if (
+                not isinstance(receipt, LockReceipt)
+                or receipt.proposal_hash != proposal.calculate_hash()
+                or receipt.party != party
+                or receipt.tx_hash != tx_hash
+                or receipt.chain != chain
+                or receipt.asset != asset
+                or receipt.amount != amount
+                or type(receipt.amount) is not int
+                or receipt.recipient != recipient
+                or receipt.secret_hash != proposal.secret_hash
+                or type(receipt.confirmations) is not int
+                or receipt.confirmations < self.min_confirmations
+                or type(receipt.refund_timestamp) is not int
+                or not time.time() + 60
+                < receipt.refund_timestamp
+                <= proposal.created_at + proposal.timeout
+            ):
+                return False
+            other = self._receipts.get(proposal_id, {})
+            source = receipt if initiator else other.get(proposal.initiator)
+            target = other.get(proposal.counterparty) if initiator else receipt
+            if (
+                source
+                and target
+                and source.refund_timestamp - target.refund_timestamp < 60
+            ):
+                return False
+        except Exception:
+            return False
+        self._receipts.setdefault(proposal_id, {})[party] = receipt
+
         # Update execution based on party
         if party == proposal.initiator:
             execution.initiator_locked = True
@@ -317,6 +449,7 @@ class AtomicSwap:
 
         return True
 
+    @_serialized
     def reveal_secret(self, proposal_id: str, secret: str) -> bool:
         """Reveal secret for atomic swap."""
         if proposal_id not in self.proposals or proposal_id not in self.executions:
@@ -327,6 +460,31 @@ class AtomicSwap:
 
         # Check if execution is in locked phase
         if execution.execution_phase != "locked":
+            return False
+
+        receipts = self._receipts.get(proposal_id, {})
+        if (
+            len(receipts) != 2
+            or proposal.is_expired()
+            or any(time.time() >= r.refund_timestamp for r in receipts.values())
+        ):
+            return False
+
+        if any(r.proposal_hash != proposal.calculate_hash() for r in receipts.values()):
+            return False
+        try:
+            for party, receipt in receipts.items():
+                current = self.verification_backend.verify_lock(
+                    deepcopy(proposal), party, receipt.tx_hash
+                )
+                if (
+                    not isinstance(current, LockReceipt)
+                    or type(current.confirmations) is not int
+                    or current.confirmations < self.min_confirmations
+                    or replace(current, confirmations=receipt.confirmations) != receipt
+                ):
+                    return False
+        except Exception:
             return False
 
         # Check if reveal is not expired
@@ -344,6 +502,7 @@ class AtomicSwap:
 
         return True
 
+    @_serialized
     def complete_swap(self, proposal_id: str) -> bool:
         """Complete atomic swap."""
         if proposal_id not in self.proposals or proposal_id not in self.executions:
@@ -354,6 +513,34 @@ class AtomicSwap:
 
         # Check if swap can be completed
         if not execution.can_complete():
+            return False
+
+        receipts = self._receipts.get(proposal_id, {})
+        if (
+            self.verification_backend is None
+            or len(receipts) != 2
+            or any(
+                r.proposal_hash != proposal.calculate_hash() for r in receipts.values()
+            )
+        ):
+            return False
+        try:
+            settlement = self.verification_backend.verify_settlement(
+                deepcopy(proposal), dict(receipts)
+            )
+            if (
+                not isinstance(settlement, SettlementReceipt)
+                or settlement.proposal_hash != proposal.calculate_hash()
+                or settlement.secret_hash != proposal.secret_hash
+            ):
+                return False
+            for transaction_id in (
+                settlement.initiator_redemption,
+                settlement.counterparty_redemption,
+            ):
+                if not _valid_tx_hash(transaction_id):
+                    return False
+        except Exception:
             return False
 
         # Update proposal status
@@ -367,12 +554,15 @@ class AtomicSwap:
 
         return True
 
+    @_serialized
     def cancel_proposal(self, proposal_id: str, party: str) -> bool:
         """Cancel atomic swap proposal."""
         if proposal_id not in self.proposals:
             return False
 
         proposal = self.proposals[proposal_id]
+        if self._receipts.get(proposal_id):
+            return False
 
         # Check if proposal can be cancelled
         if proposal.status not in ["pending", "accepted"]:
@@ -476,6 +666,13 @@ class AtomicSwap:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "AtomicSwap":
         """Create from dictionary."""
+        if data.get("executions") or any(
+            value.get("status") != "pending"
+            for value in data.get("proposals", {}).values()
+        ):
+            raise ValueError(
+                "Advanced swap state requires backend receipt re-verification"
+            )
         atomic_swap = cls()
 
         # Restore proposals
@@ -506,22 +703,39 @@ class AtomicSwap:
 
 class AtomicSwapManager:
     """Manager for atomic swap operations."""
-    
+
     def __init__(self):
         """Initialize atomic swap manager."""
         self.swaps: Dict[str, AtomicSwap] = {}
         self.proposals: Dict[str, SwapProposal] = {}
-    
+
+    def execute_swap(self, proposal):
+        return {
+            "success": False,
+            "reason": "verified_settlement_backend_required",
+            "initiator_tx_id": None,
+            "counterparty_tx_id": None,
+        }
+
+    def handle_timeout(self, proposal):
+        return {
+            "timed_out": proposal.is_expired(),
+            "refund_tx_id": None,
+            "reason": "chain_verified_refund_backend_required",
+        }
+
     def create_swap(self, swap_id: str) -> AtomicSwap:
         """Create a new atomic swap."""
-        swap = AtomicSwap(swap_id)
+        if not isinstance(swap_id, str) or not swap_id or swap_id in self.swaps:
+            raise ValueError("Swap ID must be nonempty and unique")
+        swap = AtomicSwap()
         self.swaps[swap_id] = swap
         return swap
-    
+
     def get_swap(self, swap_id: str) -> Optional[AtomicSwap]:
         """Get an atomic swap by ID."""
         return self.swaps.get(swap_id)
-    
+
     def create_proposal(
         self,
         proposal_id: str,
@@ -533,12 +747,12 @@ class AtomicSwapManager:
         target_asset: str,
         source_amount: int,
         target_amount: int,
-        timeout: int = 3600
+        timeout: int = 3600,
     ) -> SwapProposal:
         """Create a new swap proposal."""
         secret = secrets.token_hex(32)
         secret_hash = hashlib.sha256(secret.encode()).hexdigest()
-        
+
         proposal = SwapProposal(
             proposal_id=proposal_id,
             initiator=initiator,
@@ -551,49 +765,51 @@ class AtomicSwapManager:
             target_amount=target_amount,
             secret_hash=secret_hash,
             timeout=timeout,
-            secret=secret
+            secret=secret,
         )
-        
+
         self.proposals[proposal_id] = proposal
         return proposal
-    
+
     def get_proposal(self, proposal_id: str) -> Optional[SwapProposal]:
         """Get a proposal by ID."""
         return self.proposals.get(proposal_id)
-    
+
     def accept_proposal(self, proposal_id: str) -> bool:
         """Accept a swap proposal."""
         proposal = self.proposals.get(proposal_id)
         if not proposal or proposal.status != SwapStatus.PENDING.value:
             return False
-        
+
         proposal.status = SwapStatus.ACCEPTED.value
         proposal.accepted_at = time.time()
         return True
-    
+
     def complete_proposal(self, proposal_id: str) -> bool:
         """Complete a swap proposal."""
         proposal = self.proposals.get(proposal_id)
         if not proposal or proposal.status != SwapStatus.ACCEPTED.value:
             return False
-        
-        proposal.status = SwapStatus.COMPLETED.value
-        proposal.completed_at = time.time()
-        return True
-    
+
+        swap = self.swaps.get(proposal_id)
+        return swap.complete_swap(proposal_id) if swap is not None else False
+
     def cancel_proposal(self, proposal_id: str) -> bool:
         """Cancel a swap proposal."""
         proposal = self.proposals.get(proposal_id)
-        if not proposal or proposal.status not in [SwapStatus.PENDING.value, SwapStatus.ACCEPTED.value]:
+        if not proposal or proposal.status not in [
+            SwapStatus.PENDING.value,
+            SwapStatus.ACCEPTED.value,
+        ]:
             return False
-        
+
         proposal.status = SwapStatus.CANCELLED.value
         return True
-    
+
     def get_all_proposals(self) -> List[SwapProposal]:
         """Get all proposals."""
         return list(self.proposals.values())
-    
+
     def get_proposals_by_status(self, status: SwapStatus) -> List[SwapProposal]:
         """Get proposals by status."""
         return [p for p in self.proposals.values() if p.status == status.value]

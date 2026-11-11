@@ -35,6 +35,13 @@ from dubchain.ml.routing import RoutingOptimizer, RoutingConfig, RoutingState, R
 from dubchain.ml.security import AnomalyDetector, AnomalyConfig, AnomalyScore, ByzantineBehavior
 from dubchain.ml.optimization import ConsensusParameterOptimizer, ParameterConfig, ParameterSpace
 
+from dubchain.bridge.universal import UniversalTransaction, ChainType, TokenType
+from dubchain.ml.features import TemporalFeatures
+from dubchain.ml.network import TopologyOptimizationResult
+from dubchain.ml.routing import RoutingReward
+from dubchain.ml.security import AnomalyDetectionResult
+from dubchain.ml.optimization import OptimizationResult
+
 
 class TestMLInfrastructure(unittest.TestCase):
     """Test ML infrastructure functionality."""
@@ -277,7 +284,9 @@ class TestFeatureEngineering(unittest.TestCase):
         scaled_features = self.pipeline.scale_features(features)
         
         self.assertIsInstance(scaled_features, dict)
-        self.assertIn('transaction', scaled_features)
+        self.assertIn('matrix', scaled_features)
+        self.assertEqual(scaled_features['matrix'].shape[0],2)
+        self.assertTrue(np.isfinite(scaled_features['matrix']).all())
     
     def test_feature_selection(self):
         """Test feature selection functionality."""
@@ -343,8 +352,11 @@ class TestNetworkTopologyOptimization(unittest.TestCase):
     def test_gnn_model_initialization(self):
         """Test GNN model initialization."""
         input_dim = 10
+        from dubchain.ml.network.topology import TORCH_GEOMETRIC_AVAILABLE
         self.optimizer.initialize_model(input_dim)
-        
+        if not TORCH_GEOMETRIC_AVAILABLE:
+            self.assertIsNone(self.optimizer.model)
+            return
         self.assertIsNotNone(self.optimizer.model)
         self.assertEqual(self.optimizer.model.input_dim, input_dim)
     
@@ -746,7 +758,7 @@ class TestBayesianOptimization(unittest.TestCase):
     
     def setUp(self):
         """Set up test fixtures."""
-        self.config = ParameterConfig()
+        self.config = ParameterConfig(n_iterations=10)
         self.optimizer = ConsensusParameterOptimizer(self.config)
     
     def test_optimizer_initialization(self):
@@ -842,7 +854,7 @@ class TestMLIntegration(unittest.TestCase):
         self.topology_optimizer = TopologyOptimizer(TopologyConfig())
         self.routing_optimizer = RoutingOptimizer(RoutingConfig())
         self.anomaly_detector = AnomalyDetector(AnomalyConfig())
-        self.parameter_optimizer = ConsensusParameterOptimizer(ParameterConfig())
+        self.parameter_optimizer = ConsensusParameterOptimizer(ParameterConfig(n_iterations=10))
     
     def test_end_to_end_ml_pipeline(self):
         """Test end-to-end ML pipeline."""

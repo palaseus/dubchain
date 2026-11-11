@@ -161,7 +161,7 @@ class TestCUDAAccelerator(unittest.TestCase):
             self.accelerator.free_memory(ptr)
             
         except Exception as e:
-            self.skipTest(f"CUDA memory allocation failed: {e}")
+            self.fail(f"CUDA memory allocation failed: {e}")
     
     def test_matrix_multiplication(self):
         """Test CUDA matrix multiplication."""
@@ -184,7 +184,7 @@ class TestCUDAAccelerator(unittest.TestCase):
             np.testing.assert_allclose(result, expected, rtol=1e-5)
             
         except Exception as e:
-            self.skipTest(f"CUDA matrix multiplication failed: {e}")
+            self.fail(f"CUDA matrix multiplication failed: {e}")
     
     def test_cryptographic_operations(self):
         """Test CUDA cryptographic operations."""
@@ -200,7 +200,7 @@ class TestCUDAAccelerator(unittest.TestCase):
             self.assertEqual(len(hash_result), 32)  # SHA-256
             
         except Exception as e:
-            self.skipTest(f"CUDA cryptographic operations failed: {e}")
+            self.fail(f"CUDA cryptographic operations failed: {e}")
     
     def test_performance_benchmark(self):
         """Test CUDA performance benchmarking."""
@@ -229,7 +229,7 @@ class TestCUDAAccelerator(unittest.TestCase):
             self.assertEqual(len(results), len(sizes))
             
         except Exception as e:
-            self.skipTest(f"CUDA performance benchmark failed: {e}")
+            self.fail(f"CUDA performance benchmark failed: {e}")
 
 
 class TestOpenCLAccelerator(unittest.TestCase):
@@ -283,7 +283,7 @@ class TestOpenCLAccelerator(unittest.TestCase):
             self.assertIsNotNone(context)
             
         except Exception as e:
-            self.skipTest(f"OpenCL context creation failed: {e}")
+            self.fail(f"OpenCL context creation failed: {e}")
     
     def test_matrix_multiplication(self):
         """Test OpenCL matrix multiplication."""
@@ -306,7 +306,7 @@ class TestOpenCLAccelerator(unittest.TestCase):
             np.testing.assert_allclose(result, expected, rtol=1e-4)
             
         except Exception as e:
-            self.skipTest(f"OpenCL matrix multiplication failed: {e}")
+            self.fail(f"OpenCL matrix multiplication failed: {e}")
     
     def test_cryptographic_operations(self):
         """Test OpenCL cryptographic operations."""
@@ -322,7 +322,7 @@ class TestOpenCLAccelerator(unittest.TestCase):
             self.assertEqual(len(hash_result), 32)  # SHA-256
             
         except Exception as e:
-            self.skipTest(f"OpenCL cryptographic operations failed: {e}")
+            self.fail(f"OpenCL cryptographic operations failed: {e}")
 
 
 class TestCPUAccelerator(unittest.TestCase):
@@ -543,6 +543,12 @@ class TestHardwareManager(unittest.TestCase):
         mock_cpu.get_name.return_value = "CPU"
         mock_cpu.benchmark.return_value = {"throughput": 500, "latency": 0.002}
         
+        from hashlib import sha256
+        def execute(operation, params):
+            return AccelerationResult(success=True,execution_time=0.001,throughput=1000,
+                                      data=[sha256(item).digest() for item in params['data']])
+        mock_cuda.execute_operation.side_effect = execute
+        mock_cpu.execute_operation.side_effect = execute
         # Register accelerators
         self.manager.register_accelerator("cuda", mock_cuda)
         self.manager.register_accelerator("cpu", mock_cpu)
@@ -602,7 +608,7 @@ class TestHardwareIntegration(unittest.TestCase):
                 self.assertEqual(result.data.shape, (100, 100))
                 
             except Exception as e:
-                self.skipTest(f"Integration test failed for {accelerator_name}: {e}")
+                self.fail(f"Integration test failed for {accelerator_name}: {e}")
     
     def test_integration_cryptographic_operations(self):
         """Test integrated cryptographic operations across accelerators."""
@@ -625,7 +631,7 @@ class TestHardwareIntegration(unittest.TestCase):
                 self.assertEqual(len(result.data), 32)  # SHA-256
                 
             except Exception as e:
-                self.skipTest(f"Integration test failed for {accelerator_name}: {e}")
+                self.fail(f"Integration test failed for {accelerator_name}: {e}")
     
     def test_performance_comparison(self):
         """Test performance comparison across accelerators."""
@@ -654,7 +660,7 @@ class TestHardwareIntegration(unittest.TestCase):
                     }
                 
             except Exception as e:
-                self.skipTest(f"Performance comparison failed for {accelerator_name}: {e}")
+                self.fail(f"Performance comparison failed for {accelerator_name}: {e}")
         
         # Verify results
         self.assertIsInstance(results, dict)

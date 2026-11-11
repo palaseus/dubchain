@@ -403,3 +403,60 @@ print(f"Completed swap with transaction: {tx2.id}")
 - [Consensus Mechanisms](../concepts/consensus.md)
 - [Cryptography](../concepts/cryptography.md)
 - [Performance Optimization](../performance/README.md)
+
+## Client hardening
+
+EVM token balances and NFT ownership queries now use explicit read-only ABIs,
+validate addresses and reject malformed RPC values. Ethereum, BSC and Polygon
+provider construction does not probe the network; connection checks are explicit.
+
+The Bitcoin client now performs real bounded JSON-RPC calls, uses HTTP Basic
+credentials without logging them, rejects redirects and mismatched response IDs,
+and requires HTTPS for non-loopback endpoints. Async methods offload blocking RPC
+I/O. UTXO amounts are converted through Decimal to integer satoshis. Broadcast IDs
+come from Bitcoin Core; balances, UTXOs and network replies are no longer fabricated.
+Configure Bitcoin Core wallet/RPC access before use; no live external node was
+available for end-to-end verification. Local authenticated RPC tests cover the wire.
+
+Universal bridge execution is unavailable until a proof-verified settlement
+backend exists. It now rejects direct and multi-hop transfer requests rather than
+marking simulated work confirmed. Route quotes and liquidity cannot be inferred
+from registered clients. Polygon root-chain deposits likewise require explicit
+root-chain integration; a Polygon RPC connection alone is insufficient. zkEVM
+submission accepts an explicitly supplied backend and checks submission receipts;
+submission is not proof of finality or successful settlement.
+
+## Validator ballot and swap hardening
+
+Validator ballots now verify secp256k1 signatures over the network identity,
+proposal contents, voter identity, vote, membership snapshot and approval quorum.
+Membership must be explicitly registered with valid public keys and bounded
+integer stakes; a declared stake is local metadata, not proof of an on-chain deposit.
+Quorums round upward and require sufficient yes or no votes, rather than a simple
+majority of the votes received. Duplicate votes, forged signatures, expired
+proposals and cross-proposal replay are rejected. Emergency control uses signed
+epoch-bound ballots. These local ballots do not establish a distributed BFT
+protocol or authorize an unimplemented settlement backend.
+
+Swap proposal hashes now commit to every immutable term using canonical,
+domain-separated serialization, including chains, assets, amounts, secret hash
+and deadline. Public proposal serialization and representations redact secret
+preimages by default. Quantities and deadlines reject booleans/fractional amounts.
+This changes proposal commitment hashes; existing proposals must be renegotiated.
+Verified lock receipts, HTLC settlement and refund execution still require
+chain-specific integration; local swap state does not prove funds were locked.
+
+Swap lock transitions now require explicit `LockReceipt` objects from a trusted
+verification backend. The state machine checks the committed proposal, party,
+chain, asset, integer amount, recipient, hashlock, transaction ID, confirmation
+threshold and refund deadline. The initiator's refund deadline must exceed the
+counterparty's by at least 60 seconds. Both lock receipts are rechecked before
+revealing the preimage; cancellation cannot bypass recorded locks. Completion
+requires a matching `SettlementReceipt` with actual redemption transaction IDs.
+Unverified advanced JSON snapshots cannot restore lock or completion flags.
+
+These backend interfaces define required verification results; they are not a
+built-in chain-specific HTLC implementation. Without a configured backend, fund
+locking/completion and convenience execution/refund APIs refuse to claim success.
+The tests use an explicit backend fixture to verify the receipt boundary and do
+not establish live external-chain HTLC settlement.

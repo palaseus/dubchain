@@ -106,10 +106,10 @@ class PrivateKey:
         return utils.decode_dss_signature(der_signature)
 
     def __str__(self) -> str:
-        return f"PrivateKey('{self.to_hex()[:8]}...')"
+        return "PrivateKey(<redacted>...)"
 
     def __repr__(self) -> str:
-        return f"PrivateKey.from_hex('{self.to_hex()}')"
+        return "PrivateKey(<redacted>...)"
 
 
 @dataclass(frozen=True)

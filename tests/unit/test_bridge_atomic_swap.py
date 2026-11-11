@@ -312,7 +312,8 @@ class TestSwapValidator:
 
         # Valid execution
         execution = SwapExecution(
-            proposal_id="test_swap_1", lock_timeout=3600  # 1 hour
+            proposal_id="test_swap_1",
+            lock_timeout=3600,  # 1 hour
         )
         execution.initiator_locked = True
         execution.counterparty_locked = True
@@ -341,7 +342,8 @@ class TestSwapValidator:
 
         # Invalid execution - expired
         execution3 = SwapExecution(
-            proposal_id="test_swap_3", lock_timeout=1  # 1 second
+            proposal_id="test_swap_3",
+            lock_timeout=1,  # 1 second
         )
         execution3.initiator_locked = True
         execution3.counterparty_locked = True
@@ -357,7 +359,31 @@ class TestAtomicSwap:
     @pytest.fixture
     def atomic_swap(self):
         """Create an atomic swap instance."""
-        return AtomicSwap()
+        # Deterministic backend fixture tests receipt handling, not live chain finality.
+        from dubchain.bridge.atomic_swap import LockReceipt, SettlementReceipt
+
+        class Backend:
+            def verify_lock(self, proposal, party, transaction_id):
+                first = party == proposal.initiator
+                return LockReceipt(
+                    proposal.calculate_hash(),
+                    party,
+                    transaction_id,
+                    proposal.source_chain if first else proposal.target_chain,
+                    proposal.source_asset if first else proposal.target_asset,
+                    proposal.source_amount if first else proposal.target_amount,
+                    proposal.counterparty if first else proposal.initiator,
+                    proposal.secret_hash,
+                    int(proposal.created_at + proposal.timeout - (1 if first else 61)),
+                    6,
+                )
+
+            def verify_settlement(self, proposal, receipts):
+                return SettlementReceipt(
+                    proposal.calculate_hash(), "c" * 64, "d" * 64, proposal.secret_hash
+                )
+
+        return AtomicSwap(verification_backend=Backend())
 
     def test_atomic_swap_creation(self, atomic_swap):
         """Test creating an atomic swap instance."""
@@ -433,12 +459,12 @@ class TestAtomicSwap:
         execution = atomic_swap.accept_proposal(proposal.proposal_id, "bob")
 
         # Lock initiator funds
-        result = atomic_swap.lock_funds(proposal.proposal_id, "alice", "init_tx_hash")
+        result = atomic_swap.lock_funds(proposal.proposal_id, "alice", "a" * 64)
         assert result is True
         assert execution.initiator_locked is True
 
         # Lock counterparty funds
-        result = atomic_swap.lock_funds(proposal.proposal_id, "bob", "counter_tx_hash")
+        result = atomic_swap.lock_funds(proposal.proposal_id, "bob", "b" * 64)
         assert result is True
         assert execution.counterparty_locked is True
 
@@ -460,8 +486,8 @@ class TestAtomicSwap:
         execution = atomic_swap.accept_proposal(proposal.proposal_id, "bob")
 
         # Lock funds first
-        atomic_swap.lock_funds(proposal.proposal_id, "alice", "init_tx_hash")
-        atomic_swap.lock_funds(proposal.proposal_id, "bob", "counter_tx_hash")
+        atomic_swap.lock_funds(proposal.proposal_id, "alice", "a" * 64)
+        atomic_swap.lock_funds(proposal.proposal_id, "bob", "b" * 64)
 
         # Reveal secret
         secret = proposal.secret
@@ -488,8 +514,8 @@ class TestAtomicSwap:
         execution = atomic_swap.accept_proposal(proposal.proposal_id, "bob")
 
         # Lock funds and reveal secret
-        atomic_swap.lock_funds(proposal.proposal_id, "alice", "init_tx_hash")
-        atomic_swap.lock_funds(proposal.proposal_id, "bob", "counter_tx_hash")
+        atomic_swap.lock_funds(proposal.proposal_id, "alice", "a" * 64)
+        atomic_swap.lock_funds(proposal.proposal_id, "bob", "b" * 64)
         atomic_swap.reveal_secret(proposal.proposal_id, proposal.secret)
 
         # Complete swap
@@ -614,8 +640,8 @@ class TestAtomicSwap:
         execution1 = atomic_swap.accept_proposal(proposal1.proposal_id, "bob")
 
         # Lock funds and reveal secret
-        atomic_swap.lock_funds(proposal1.proposal_id, "alice", "init_tx_hash")
-        atomic_swap.lock_funds(proposal1.proposal_id, "bob", "counter_tx_hash")
+        atomic_swap.lock_funds(proposal1.proposal_id, "alice", "a" * 64)
+        atomic_swap.lock_funds(proposal1.proposal_id, "bob", "b" * 64)
         atomic_swap.reveal_secret(proposal1.proposal_id, proposal1.secret)
         atomic_swap.complete_swap(proposal1.proposal_id)
 

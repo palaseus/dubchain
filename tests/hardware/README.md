@@ -137,3 +137,19 @@ Generate test coverage report:
 ```bash
 python -m pytest tests/hardware/ --cov=src/dubchain/hardware --cov-report=html
 ```
+
+## Current execution and measurement contracts
+
+OpenCL crypto entry points use real CPU hashing and signature verification until
+verified OpenCL kernels exist. Execution results identify CPU fallback; no GPU
+cryptographic speedup is claimed. Signature verification requires public keys.
+OpenCL memory usage tracks owned allocations rather than reporting total device
+capacity as usage. Unknown operation names fail explicitly.
+
+Benchmarks verify every result before recording timings and use monotonic timers.
+Shared-host timing variation is informational by default; set `HARDWARE_MAX_CV`
+only for a provisioned environment with an established timing budget. The continuous
+stress test retains its 30-second workload and has a 60-second test deadline.
+Unavailable hardware is skipped; operations failing on available devices fail tests.
+Latest focused verification: 45 hardware checks passed, with 10 hardware-dependent
+skips. Actual CUDA/OpenCL hardware execution remains unverified in this environment.

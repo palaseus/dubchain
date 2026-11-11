@@ -112,6 +112,7 @@ class ChannelEvent(Enum):
     CREATED = "created"
     OPENED = "opened"
     UPDATED = "updated"
+    STATE_UPDATED = "updated"
     CLOSED = "closed"
     DISPUTED = "disputed"
     EXPIRED = "expired"
@@ -176,6 +177,7 @@ class LegacyChannelState:
 class ChannelConfig:
     """Configuration for state channels."""
 
+    max_state_updates: int = 10000
     max_participants: int = 10
     min_balance: int = 1000
     max_balance: int = 1000000000
@@ -193,6 +195,10 @@ class ChannelConfig:
     enable_fraud_proofs: bool = True  # Added for test compatibility
     enable_timeout_mechanism: bool = True  # Added for test compatibility
     state_update_timeout: int = 300  # Added for test compatibility - 5 minutes
+
+    def __post_init__(self):
+        if type(self.max_state_updates) is not int or self.max_state_updates <= 0:
+            raise ValueError("max_state_updates must be a positive integer")
 
     def to_dict(self):
         return asdict(self)

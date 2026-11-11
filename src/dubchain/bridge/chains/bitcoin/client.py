@@ -26,11 +26,11 @@ logger = get_logger(__name__)
 @dataclass
 class BitcoinConfig:
     """Configuration for Bitcoin RPC client."""
-    
+
     rpc_host: str = "localhost"
     rpc_port: int = 8332
     rpc_user: str = ""
-    rpc_password: str = ""
+    rpc_password: str = field(default="", repr=False)
     rpc_timeout: int = 30
     network: str = "mainnet"  # "mainnet", "testnet", "regtest"
     enable_segwit: bool = True
@@ -40,7 +40,7 @@ class BitcoinConfig:
 @dataclass
 class UTXO:
     """Unspent Transaction Output."""
-    
+
     txid: str
     vout: int
     amount_satoshi: int
@@ -52,11 +52,12 @@ class UTXO:
 @dataclass
 class BitcoinTransaction:
     """Bitcoin transaction."""
-    
+
     txid: str
-    hex: str
-    confirmations: int
-    time: int
+    hex: str = ""
+    confirmations: int = 0
+    time: int = 0
+    fee: int = 0
     blocktime: Optional[int] = None
     blockhash: Optional[str] = None
     inputs: List[Dict[str, Any]] = field(default_factory=list)
@@ -66,7 +67,7 @@ class BitcoinTransaction:
 @dataclass
 class BitcoinBlock:
     """Bitcoin block."""
-    
+
     hash: str
     height: int
     time: int
@@ -77,164 +78,257 @@ class BitcoinBlock:
     nextblockhash: Optional[str] = None
 
 
-class BitcoinRPCClient:
-    """Bitcoin Core RPC client."""
-    
-    def __init__(self, config: BitcoinConfig):
-        """Initialize Bitcoin RPC client."""
-        self.config = config
-        self._session: Optional[Any] = None
-        self._initialized = False
-        
-    async def initialize(self) -> bool:
-        """Initialize the RPC client."""
+class BitcoinTransport:
+    """Bounded JSON-RPC over verified HTTPS or loopback HTTP."""
+
+    def __init__(self, config):
+        from urllib.parse import urlsplit
+        import ipaddress
+
+        host = config.rpc_host
+        url = host if "://" in host else f"http://{host}:{config.rpc_port}"
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username
+            or parsed.password
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("Invalid Bitcoin RPC endpoint")
         try:
-            # In a real implementation, this would create an HTTP client
-            # For now, we'll just mark as initialized
-            self._initialized = True
-            logger.info("Bitcoin RPC client initialized")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to initialize Bitcoin RPC client: {e}")
-            return False
-    
-    async def get_balance(self, address: str) -> int:
-        """Get balance for an address."""
-        if not self._initialized:
-            raise ClientError("Bitcoin RPC client not initialized")
-        
-        # Simulate RPC call
-        logger.info(f"Getting balance for address: {address}")
-        return 1000000  # 0.01 BTC in satoshis
-    
-    async def get_utxos(self, address: str) -> List[UTXO]:
-        """Get UTXOs for an address."""
-        if not self._initialized:
-            raise ClientError("Bitcoin RPC client not initialized")
-        
-        # Simulate UTXOs
-        utxos = [
-            UTXO(
-                txid="abc123...",
-                vout=0,
-                amount_satoshi=500000,
-                script_pubkey="76a914...",
-                confirmations=6,
-                address=address
-            ),
-            UTXO(
-                txid="def456...",
-                vout=1,
-                amount_satoshi=500000,
-                script_pubkey="76a914...",
-                confirmations=6,
-                address=address
+            loopback = (
+                parsed.hostname == "localhost"
+                or ipaddress.ip_address(parsed.hostname).is_loopback
             )
-        ]
-        
-        logger.info(f"Found {len(utxos)} UTXOs for address: {address}")
-        return utxos
-    
-    async def get_transaction(self, txid: str) -> Optional[BitcoinTransaction]:
-        """Get transaction by ID."""
-        if not self._initialized:
-            raise ClientError("Bitcoin RPC client not initialized")
-        
-        # Simulate transaction
-        tx = BitcoinTransaction(
-            txid=txid,
-            hex="0100000001...",
-            confirmations=6,
-            time=int(time.time()),
-            blocktime=int(time.time()),
-            blockhash="block123...",
-            inputs=[{"txid": "prev_tx", "vout": 0}],
-            outputs=[{"address": "recipient", "value": 100000}]
+        except ValueError:
+            loopback = False
+        if parsed.scheme != "https" and not loopback:
+            raise ValueError("Remote Bitcoin RPC requires HTTPS")
+        if type(config.rpc_timeout) is not int or not 0 < config.rpc_timeout <= 300:
+            raise ValueError("Invalid Bitcoin RPC timeout")
+        self.url, self.config = url, config
+
+    def call(self, method, *params):
+        from decimal import Decimal
+        from urllib.request import Request, build_opener, HTTPRedirectHandler
+        from urllib.error import URLError
+        import secrets
+
+        if not self.config.rpc_user or not self.config.rpc_password:
+            raise ClientError("Bitcoin RPC credentials must be configured")
+
+        class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+
+        request_id = secrets.token_hex(16)
+        payload = json.dumps(
+            {
+                "jsonrpc": "1.0",
+                "id": request_id,
+                "method": method,
+                "params": list(params),
+            },
+            allow_nan=False,
+        ).encode()
+        authorization = base64.b64encode(
+            f"{self.config.rpc_user}:{self.config.rpc_password}".encode()
+        ).decode()
+        request = Request(
+            self.url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": "Basic " + authorization,
+            },
         )
-        
-        logger.info(f"Retrieved transaction: {txid}")
-        return tx
-    
-    async def get_block(self, block_hash: str) -> Optional[BitcoinBlock]:
-        """Get block by hash."""
-        if not self._initialized:
-            raise ClientError("Bitcoin RPC client not initialized")
-        
-        # Simulate block
-        block = BitcoinBlock(
-            hash=block_hash,
-            height=800000,
-            time=int(time.time()),
-            tx_count=2000,
-            size=1000000,
-            weight=4000000,
-            previousblockhash="prev_block123...",
-            nextblockhash="next_block456..."
-        )
-        
-        logger.info(f"Retrieved block: {block_hash}")
-        return block
-    
-    async def send_raw_transaction(self, raw_tx_hex: str) -> str:
-        """Send raw transaction."""
-        if not self._initialized:
-            raise ClientError("Bitcoin RPC client not initialized")
-        
-        # Simulate transaction broadcast
-        txid = hashlib.sha256(raw_tx_hex.encode()).hexdigest()
-        logger.info(f"Broadcasted transaction: {txid}")
-        return txid
-    
-    async def estimate_fee(self, target_blocks: int = 6) -> float:
-        """Estimate fee rate."""
-        if not self._initialized:
-            raise ClientError("Bitcoin RPC client not initialized")
-        
-        # Simulate fee estimation
-        fee_rate = 10.0  # satoshis per byte
-        logger.info(f"Estimated fee rate: {fee_rate} sat/byte")
-        return fee_rate
-    
-    async def get_network_info(self) -> Dict[str, Any]:
-        """Get network information."""
-        if not self._initialized:
-            raise ClientError("Bitcoin RPC client not initialized")
-        
-        # Simulate network info
-        info = {
-            "version": 250000,
-            "subversion": "/Satoshi:25.0.0/",
-            "protocolversion": 70016,
-            "localservices": "0000000000000409",
-            "timeoffset": 0,
-            "connections": 8,
-            "networkactive": True,
-            "networks": [
-                {
-                    "name": "ipv4",
-                    "limited": False,
-                    "reachable": True,
-                    "proxy": "",
-                    "proxy_randomize_credentials": False
-                }
-            ]
-        }
-        
-        logger.info("Retrieved network information")
-        return info
-    
-    async def cleanup(self) -> None:
-        """Cleanup the RPC client."""
+        try:
+            with build_opener(NoRedirect()).open(
+                request, timeout=self.config.rpc_timeout
+            ) as response:
+                body = response.read(16 * 1024 * 1024 + 1)
+            if len(body) > 16 * 1024 * 1024:
+                raise ClientError("Bitcoin RPC response exceeds size limit")
+            value = json.loads(body, parse_float=Decimal)
+            if (
+                not isinstance(value, dict)
+                or value.get("id") != request_id
+                or value.get("error") is not None
+                or "result" not in value
+            ):
+                raise ClientError(
+                    "Bitcoin RPC rejected request or returned an invalid response"
+                )
+            return value["result"]
+        except (URLError, OSError, ValueError) as error:
+            raise ClientError("Bitcoin RPC request failed") from error
+
+    def __getattr__(self, method):
+        if method.startswith("_"):
+            raise AttributeError(method)
+        return lambda *params: self.call(method, *params)
+
+
+def _satoshis(value):
+    from decimal import Decimal, InvalidOperation
+
+    try:
+        amount = Decimal(str(value)) * 100000000
+        if not amount.is_finite() or amount < 0 or amount != amount.to_integral_value():
+            raise ValueError("Invalid Bitcoin amount")
+        return int(amount)
+    except (InvalidOperation, ValueError) as error:
+        raise ClientError("Invalid Bitcoin amount returned by RPC") from error
+
+
+class BitcoinRPCClient:
+    """Asynchronous Bitcoin Core client with no simulated ledger responses."""
+
+    def __init__(self, config):
+        self.config = config
+        self.rpc_client = BitcoinTransport(config)
         self._initialized = False
-        logger.info("Bitcoin RPC client cleaned up")
+
+    def test_connection(self):
+        try:
+            info = self.rpc_client.getblockchaininfo()
+            expected = {
+                "mainnet": "main",
+                "testnet": "test",
+                "regtest": "regtest",
+                "signet": "signet",
+            }
+            return isinstance(info, dict) and info.get("chain") == expected.get(
+                self.config.network
+            )
+        except Exception:
+            return False
+
+    async def initialize(self):
+        self._initialized = await asyncio.to_thread(self.test_connection)
+        return self._initialized
+
+    async def get_utxos(self, address):
+        rows = await asyncio.to_thread(
+            self.rpc_client.listunspent,
+            self.config.min_confirmations,
+            9999999,
+            [address],
+        )
+        if not isinstance(rows, list) or len(rows) > 100000:
+            raise ClientError("Invalid UTXO response")
+        result = []
+        for row in rows:
+            if (
+                row.get("address") != address
+                or type(row.get("vout")) is not int
+                or row["vout"] < 0
+                or type(row.get("confirmations")) is not int
+                or row["confirmations"] < self.config.min_confirmations
+            ):
+                raise ClientError("Invalid UTXO member")
+            result.append(
+                UTXO(
+                    row["txid"],
+                    row["vout"],
+                    _satoshis(row["amount"]),
+                    row["scriptPubKey"],
+                    row["confirmations"],
+                    row["address"],
+                )
+            )
+        return result
+
+    async def get_balance(self, address):
+        return sum(item.amount_satoshi for item in await self.get_utxos(address))
+
+    async def get_address_info(self, address):
+        return await asyncio.to_thread(self.rpc_client.getaddressinfo, address)
+
+    async def create_multisig_address(self, public_keys, required):
+        from ....crypto.signatures import PublicKey
+
+        if (
+            type(required) is not int
+            or not 1 <= required <= len(public_keys) <= 20
+            or len(set(public_keys)) != len(public_keys)
+        ):
+            raise ValueError("Invalid multisig threshold or keys")
+        for key in public_keys:
+            PublicKey.from_hex(key)
+        return await asyncio.to_thread(
+            self.rpc_client.createmultisig, required, list(public_keys)
+        )
+
+    async def get_transaction(self, txid):
+        row = await asyncio.to_thread(self.rpc_client.getrawtransaction, txid, True)
+        if not isinstance(row, dict) or row.get("txid") != txid:
+            raise ClientError("Invalid transaction response")
+        return BitcoinTransaction(
+            txid=txid,
+            hex=row["hex"],
+            confirmations=row.get("confirmations", 0),
+            time=row.get("time", 0),
+            blocktime=row.get("blocktime"),
+            blockhash=row.get("blockhash"),
+            inputs=row.get("vin", []),
+            outputs=row.get("vout", []),
+        )
+
+    async def get_block(self, block_hash):
+        row = await asyncio.to_thread(self.rpc_client.getblock, block_hash, 1)
+        if not isinstance(row, dict) or row.get("hash") != block_hash:
+            raise ClientError("Invalid block response")
+        return BitcoinBlock(
+            hash=block_hash,
+            height=row["height"],
+            time=row["time"],
+            tx_count=len(row["tx"]),
+            size=row["size"],
+            weight=row["weight"],
+            previousblockhash=row.get("previousblockhash"),
+            nextblockhash=row.get("nextblockhash"),
+        )
+
+    async def send_raw_transaction(self, raw_tx_hex):
+        if (
+            not isinstance(raw_tx_hex, str)
+            or not raw_tx_hex
+            or len(raw_tx_hex) > 8 * 1024 * 1024
+        ):
+            raise ValueError("Invalid raw transaction")
+        bytes.fromhex(raw_tx_hex)
+        result = await asyncio.to_thread(self.rpc_client.sendrawtransaction, raw_tx_hex)
+        if not isinstance(result, str) or len(result) != 64:
+            raise ClientError("Invalid broadcast receipt")
+        bytes.fromhex(result)
+        return result
+
+    async def estimate_fee(self, target_blocks=6):
+        if type(target_blocks) is not int or not 1 <= target_blocks <= 1008:
+            raise ValueError("Invalid fee estimate target")
+        result = await asyncio.to_thread(
+            self.rpc_client.estimatesmartfee, target_blocks
+        )
+        if not isinstance(result, dict) or "feerate" not in result:
+            raise ClientError("Fee estimate unavailable")
+        return _satoshis(result["feerate"]) / 1000
+
+    async def get_network_info(self):
+        return await asyncio.to_thread(self.rpc_client.getnetworkinfo)
+
+    async def cleanup(self):
+        self._initialized = False
 
 
-# Alias for backward compatibility
 BitcoinClient = BitcoinRPCClient
+
 
 __all__ = [
     "BitcoinRPCClient",
-    "BitcoinClient", 
+    "BitcoinClient",
     "BitcoinConfig",
     "BitcoinTransaction",
     "BitcoinBlock",

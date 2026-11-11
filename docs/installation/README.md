@@ -25,6 +25,7 @@ there is no `requirements.txt` installation path.
 | Extra | Libraries and intended use |
 | --- | --- |
 | `dev` | pytest/asyncio/cov/mock/timeout, Hypothesis, Ruff, build |
+| `service` | Managed core REST service (FastAPI/Uvicorn) |
 | `api` | FastAPI, Uvicorn, aiofiles, PyJWT, Strawberry GraphQL, gRPC |
 | `bridge` | aiohttp, Web3 7 and base58 |
 | `cache` | Redis and pymemcache clients |

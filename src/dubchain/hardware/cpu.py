@@ -333,13 +333,15 @@ class CPUAccelerator(HardwareAccelerator):
                 if a is not None and b is not None:
                     result = np.dot(a, b)
                 else:
-                    result = np.array([])
+                    raise ValueError('Both matrices are required')
             elif operation == "hash_batch":
                 # Hash batch operation
                 batch_data = data.get("data", [])
                 result = [hash_bytes(item, data.get("algorithm", "sha256")) for item in batch_data]
+            elif operation == 'compute_hash':
+                result = hash_bytes(data['data'],data.get('algorithm','sha256'))
             else:
-                result = None
+                raise ValueError('Unsupported accelerator operation')
             
             execution_time = time.time() - start_time
             throughput = len(data) / execution_time if execution_time > 0 else 0
@@ -348,7 +350,7 @@ class CPUAccelerator(HardwareAccelerator):
                 success=True,
                 execution_time=execution_time,
                 throughput=throughput,
-                data=result
+                data=result, acceleration_type=AccelerationType.CPU
             )
             
         except Exception as e:
@@ -358,7 +360,7 @@ class CPUAccelerator(HardwareAccelerator):
                 execution_time=execution_time,
                 throughput=0,
                 data=None,
-                error_message=str(e)
+                error_message=str(e), acceleration_type=AccelerationType.CPU
             )
     
     def get_device_info(self) -> Dict[str, Any]:

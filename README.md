@@ -2,9 +2,17 @@
 
 DubChain is a Python blockchain research and educational project. Version 0.3.0
 includes a validated UTXO core, wallet primitives, bounded caches, SQLite storage,
-peer transport and a local signed state-channel ledger. Bridge, API, advanced
+peer transport and a local signed state-channel ledger. Bridge, legacy API, advanced
 consensus, VM, governance, ML and accelerator modules are research integrations;
 a passing unit suite does not establish production readiness or end-to-end support.
+
+## Managed runtime
+
+The new [managed node guide](deploy/README.md) covers the embedded durable ledger,
+a private authenticated REST service and certificate-enrolled TLS replication.
+Run `python -m dubchain.node --help` for commands. This deployment profile uses a
+single publisher and verified followers. Broader experimental integrations remain
+outside its supported deployment boundary.
 
 ## Installation
 
@@ -25,6 +33,7 @@ are declared in [pyproject.toml](pyproject.toml).
 | Extra | Purpose |
 | --- | --- |
 | `dev` | pytest, Hypothesis, Ruff and package build tools |
+| `service` | Managed core REST service and node runtime |
 | `api` | REST, GraphQL and gRPC libraries; server integration remains incomplete |
 | `bridge` | HTTP/Web3 clients for chain-specific research |
 | `cache` | Redis and Memcached clients; servers are configured separately |
@@ -74,8 +83,8 @@ compiler/deployment workflow.
   See [storage contracts and migration requirements](docs/modules/storage/README.md).
 - Peers use bounded length-prefixed TCP frames. Connection management owns socket
   lifecycle and maintenance tasks; gossip separates elapsed TTL from hop count.
-  Routing sends through the destination socket. Transport encryption and remote
-  authentication require integration work.
+  Routing sends through the destination socket. The managed runtime uses a
+  separate mutually authenticated TLS transport with explicit certificate pins.
 - Signed local channel updates bind channel identity, participants, sequence and
   transfer contents. Updates enforce quorum, debiting-party consent and balance
   conservation. On-chain settlement and dispute orchestration remain incomplete.
@@ -94,15 +103,16 @@ python -m pytest tests/unit --timeout=30
 python -m build
 ```
 
-The latest local full unit run on Python 3.12 passed **4,111 tests with zero
-failures and zero errors**. Eleven regression tests cover real localhost TCP,
-destination routing, bounded gossip, tampering/replay and channel import rules.
-The focused core, cache and storage gates also pass. See the
-[testing guide](docs/testing/README.md) for scope, dependencies and CI details.
+The latest local Python 3.12 run passed **4,610 tests with zero failures or
+errors**, including all **4,206 unit tests**. The managed runtime gate passed
+**92 checks**. There were **86 skips** for existing disabled legacy tests,
+unavailable accelerators and one legacy flaky check. Builds, package smoke
+checks and the installed dependency audit passed. See the
+[testing guide](docs/testing/README.md) for exact scope and CI details.
 
-The wider suite outside `tests/unit` is a separate diagnostic and is not claimed
-to pass. REST/GraphQL/gRPC wiring, older channel orchestration, chain-specific
-bridges and some ZKP backends retain incomplete interfaces or placeholders.
+Legacy GraphQL/gRPC wiring, on-chain channel settlement, chain-specific bridges
+and some ZKP backends retain incomplete interfaces or require external backends.
+Passing tests do not turn those research integrations into deployed services.
 
 ```bash
 python -m pytest --continue-on-collection-errors --timeout=30

@@ -196,3 +196,9 @@ Tests are designed to run in CI/CD pipelines with:
 - Security scanning
 - Performance benchmarking
 - Result archiving
+
+The penetration module now exercises real local API authentication/payload limits,
+validator ballot verification, AEAD tampering rejection, signature tampering and
+wire decoding. It no longer produces random scan results or reports outcomes from
+permissive mock bridge implementations. These are local adversarial checks, not a
+live deployment penetration audit. Five checks passed in the focused run.

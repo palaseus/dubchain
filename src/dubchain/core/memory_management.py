@@ -194,6 +194,7 @@ class MemoryMonitor:
     def __init__(self, update_interval: float = 1.0):
         self.update_interval = update_interval
         self._running = False
+        self._stop_event = threading.Event()
         self._monitor_thread: Optional[threading.Thread] = None
         self._stats_history: deque = deque(maxlen=1000)
         self._current_stats: Optional[MemoryStats] = None
@@ -215,6 +216,9 @@ class MemoryMonitor:
             if self._running:
                 return
 
+            if self._monitor_thread is not None and self._monitor_thread.is_alive():
+                raise RuntimeError("Previous memory monitor is still stopping")
+            self._stop_event.clear()
             self._running = True
             self._monitor_thread = threading.Thread(
                 target=self._monitor_worker, daemon=True
@@ -225,8 +229,10 @@ class MemoryMonitor:
         """Stop memory monitoring."""
         with self._lock:
             self._running = False
-            if self._monitor_thread:
-                self._monitor_thread.join(timeout=5.0)
+            self._stop_event.set()
+            worker = self._monitor_thread
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=5.0)
 
     def get_current_stats(self) -> MemoryStats:
         """Get current memory statistics."""
@@ -307,11 +313,11 @@ class MemoryMonitor:
                 # Detect memory leaks
                 self._detect_memory_leaks()
 
-                time.sleep(self.update_interval)
+                self._stop_event.wait(self.update_interval)
 
             except Exception as e:
                 print(f"Memory monitoring error: {e}")
-                time.sleep(self.update_interval)
+                self._stop_event.wait(self.update_interval)
 
     def _collect_stats(self) -> MemoryStats:
         """Collect current memory statistics."""
@@ -836,11 +842,10 @@ class MemoryManager:
 
     def cleanup(self) -> None:
         """Clean up memory management resources."""
+        # A monitor callback may need the manager lock while stopping.
+        if self._monitor:
+            self._monitor.stop()
         with self._lock:
-            # Stop monitoring
-            if self._monitor:
-                self._monitor.stop()
-
             # Clear pools
             for pool in self._pools.values():
                 pool.clear()

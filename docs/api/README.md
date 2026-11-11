@@ -1,13 +1,14 @@
 # API and source index
 
-DubChain 0.3.0 exposes Python APIs. The separate REST, GraphQL and gRPC server code
-still references missing services and mismatched interfaces; installing `[api]`
-does not make those servers operational. There is no documented end-to-end HTTP
-or Solidity deployment workflow in this release.
+The managed core REST factory now serves durable ledger reads and signed
+transaction/block submission. See the [operating guide](../../deploy/README.md)
+for authentication, limits and deployment. Legacy GraphQL/gRPC and experimental
+wallet/contract/bridge server integrations remain incomplete.
 
 | Area | Entry points | Contract |
 | --- | --- | --- |
 | Chain | `dubchain.Blockchain`, `dubchain.PrivateKey` | [Quick start](../quickstart/README.md), [core source](../../src/dubchain/core/blockchain.py) |
+| Managed ledger | `DurableLedger`, `backup_database`, `dubchain-node` | [Operation and recovery](../../deploy/README.md), [ledger source](../../src/dubchain/core/ledger.py) |
 | Transactions | `Transaction`, `TransactionInput`, `TransactionOutput` | [Transaction source](../../src/dubchain/core/transaction.py) |
 | Wallet | `HDWallet`, `MnemonicGenerator`, BIP32 derivation | [Wallet compatibility](../modules/core_wallet.md), [wallet source](../../src/dubchain/wallet) |
 | Cache | Memory/LRU/LFU/TTL, hierarchy, external adapters | [Cache contracts](../modules/cache.md) |

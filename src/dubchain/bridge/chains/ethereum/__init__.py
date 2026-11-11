@@ -9,6 +9,8 @@ This module provides comprehensive Ethereum blockchain integration including:
 - Gas price optimization
 """
 
+from ..evm_queries import EVMTokenQueries
+
 import asyncio
 import json
 import time
@@ -217,7 +219,7 @@ class GasPriceOracle:
         )
 
 
-class EthereumClient:
+class EthereumClient(EVMTokenQueries):
     """Ethereum Web3 client."""
     
     def __init__(self, config: EthereumConfig):
@@ -241,15 +243,8 @@ class EthereumClient:
             if self.config.enable_poa_middleware:
                 self.web3.middleware_onion.inject(geth_poa_middleware, layer=0)
             
-            # Test connection
-            if not self.web3.is_connected():
-                raise RuntimeError("Failed to connect to Ethereum node")
-            
-            # Verify chain ID
-            actual_chain_id = self.web3.eth.chain_id
-            if actual_chain_id != self.config.chain_id:
-                print(f"Warning: Chain ID mismatch. Expected {self.config.chain_id}, got {actual_chain_id}")
-            
+            # Provider construction performs no network I/O. Probe connectivity
+            # explicitly so creating a client cannot block or leak endpoint errors.
             self._initialized = True
             
             # Initialize monitoring service

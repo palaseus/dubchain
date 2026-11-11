@@ -147,8 +147,13 @@ class TestChannelLifecycleIntegration:
         success, errors = self.manager.update_channel_state(
             channel_id, update, self.public_keys
         )
+        assert success is False
+        assert self.manager.get_channel_info(channel_id)['sequence_number'] == 0
+        with patch('src.dubchain.state_channels.validated_updates.time.time',
+                   return_value=update.state_data['condition']['target_time'] + 1):
+            success, errors = self.manager.update_channel_state(channel_id, update, self.public_keys)
         assert success is True
-        assert len(errors) == 0
+        assert not errors
     
     def _create_transfer_update(self, channel_id, sequence, sender, recipient, amount):
         """Create a transfer state update."""
@@ -242,33 +247,15 @@ class TestDisputeResolutionIntegration:
         success, dispute_id, errors = self.manager.initiate_dispute(
             channel_id, "alice", "Invalid state", evidence
         )
-        assert success is True
-        assert dispute_id is not None
-        
-        # Verify dispute was created
-        dispute = self.manager.dispute_manager.contract.get_dispute(dispute_id)
-        assert dispute is not None
-        assert dispute.channel_id == channel_id
-        assert dispute.initiator == "alice"
-        
-        # Verify dispute can be retrieved and has correct properties
-        dispute = self.manager.dispute_manager.contract.get_dispute(dispute_id)
-        assert dispute is not None
-        assert dispute.channel_id == channel_id
-        assert dispute.initiator == "alice"
-        assert dispute.status == DisputeStatus.EVIDENCE_PERIOD
-        
-        # Resolve dispute
-        channel_state = self.manager.off_chain_manager.get_channel_state(channel_id)
-        success = self.manager.dispute_manager.resolve_dispute(
-            dispute_id, channel_state, "Resolved in favor of alice"
-        )
-        assert success is True
-        
-        # Verify dispute is resolved
-        dispute = self.manager.dispute_manager.contract.get_dispute(dispute_id)
-        assert dispute.status.value == "resolved"
-    
+        # No backend is configured: settlement must fail without changing funds.
+        assert success is False
+        assert dispute_id is None
+        assert errors
+        info = self.manager.get_channel_info(channel_id)
+        assert info['status'] == ChannelStatus.OPEN.value
+        assert info['sequence_number'] == 2
+        assert info['balances'] == {'alice':8000, 'bob':10000}
+
     def _create_transfer_update(self, channel_id, sequence, sender, recipient, amount):
         """Create a transfer state update."""
         return StateUpdate(
@@ -517,7 +504,7 @@ class TestPerformanceIntegration:
         # Create updates concurrently
         def perform_update(sequence):
             update = self._create_transfer_update(
-                channel_id, sequence, "alice", "bob", 100
+                channel_id, 1, "alice", "bob", 100
             )
             self._sign_update(update)
             
@@ -533,8 +520,8 @@ class TestPerformanceIntegration:
         
         # Some updates should succeed, others should fail due to sequence conflicts
         successful_updates = sum(1 for success, _ in results if success)
-        assert successful_updates > 0  # At least some should succeed
-        assert successful_updates < 10  # Not all should succeed due to concurrency
+        assert successful_updates == 1
+        assert self.manager.get_channel_info(channel_id)['sequence_number'] == 1
     
     def test_memory_usage_stability(self):
         """Test memory usage stability over time."""

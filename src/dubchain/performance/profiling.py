@@ -193,6 +193,10 @@ class CPUTimeProfiler:
 class MemoryProfiler:
     """Memory allocation profiler."""
     
+    _trace_lock = threading.RLock()
+    _trace_users = 0
+    _owns_trace = False
+
     def __init__(self, config: ProfilingConfig):
         self.config = config
         self.tracemalloc_started = False
@@ -201,23 +205,34 @@ class MemoryProfiler:
         
     def start(self) -> None:
         """Start memory profiling."""
-        if not self.tracemalloc_started:
-            # Start tracemalloc without limit parameter for compatibility
-            tracemalloc.start()
+        with self._trace_lock:
+            if self.tracemalloc_started:
+                raise RuntimeError("Memory profiling already started")
+            if MemoryProfiler._trace_users == 0:
+                MemoryProfiler._owns_trace = not tracemalloc.is_tracing()
+                if MemoryProfiler._owns_trace:
+                    tracemalloc.start()
+            MemoryProfiler._trace_users += 1
+            self.snapshots.clear()
             self.tracemalloc_started = True
-            
+
     def stop(self) -> ProfilingResult:
-        """Stop memory profiling and return results."""
-        if not self.tracemalloc_started:
-            raise RuntimeError("Memory profiling not started")
-            
-        # Take final snapshot
-        final_snapshot = tracemalloc.take_snapshot()
-        self.snapshots.append(final_snapshot)
-        
-        # Analyze memory usage
-        return self._analyze_memory_usage()
-        
+        """Release owned tracing even when snapshot analysis fails."""
+        with self._trace_lock:
+            if not self.tracemalloc_started:
+                raise RuntimeError("Memory profiling not started")
+            try:
+                self._peak_bytes = tracemalloc.get_traced_memory()[1]
+                self.snapshots.append(tracemalloc.take_snapshot())
+                return self._analyze_memory_usage()
+            finally:
+                self.snapshots.clear()
+                self.tracemalloc_started = False
+                MemoryProfiler._trace_users -= 1
+                if MemoryProfiler._trace_users == 0 and MemoryProfiler._owns_trace:
+                    tracemalloc.stop()
+                    MemoryProfiler._owns_trace = False
+
     def take_snapshot(self) -> None:
         """Take a memory snapshot."""
         if self.tracemalloc_started:
@@ -243,14 +258,9 @@ class MemoryProfiler:
         
         for stat in top_stats:
             try:
-                traceback_line = stat.traceback.format()[-1]
-                if ':' in traceback_line:
-                    filename, line_number = traceback_line.split(':')[:2]
-                    function_name = self._extract_function_name(filename, int(line_number))
-                else:
-                    filename = traceback_line
-                    line_number = 0
-                    function_name = "unknown_function"
+                frame = stat.traceback[-1]
+                filename, line_number = frame.filename, frame.lineno
+                function_name = self._extract_function_name(filename, line_number)
             except (ValueError, IndexError):
                 filename = "unknown_file"
                 line_number = 0
@@ -273,7 +283,7 @@ class MemoryProfiler:
             
         # Calculate peak memory
         if self.snapshots:
-            peak_memory = max(snapshot.traceback_limit for snapshot in self.snapshots)
+            peak_memory = self._peak_bytes
             
         # Sort by memory usage
         functions.sort(key=lambda x: x.memory_peak, reverse=True)
@@ -409,7 +419,7 @@ class PerformanceProfiler:
             # Stop profiling even on exception
             if self.config.enable_cpu_profiling:
                 self.cpu_profiler.stop()
-            if self.config.enable_memory_profiling:
+            if self.config.enable_memory_profiling and self.memory_profiler.tracemalloc_started:
                 self.memory_profiler.stop()
             raise
             

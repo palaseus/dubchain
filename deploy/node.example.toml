@@ -1,0 +1,33 @@
+# Paths resolve relative to this file. Generate genesis.json once and distribute
+# the identical file and consensus settings to every member of this network.
+[node]
+database = "data/node.db"
+genesis = "genesis.json"
+network_id = "replace-with-your-network-id"
+role = "publisher"
+
+[consensus]
+max_block_size = 65536
+
+[http]
+enabled = true
+host = "127.0.0.1"
+port = 8080
+token_env = "DUBCHAIN_API_TOKEN"
+
+# Enable only after provisioning a trusted CA and a certificate/key per node.
+# [peers]
+# ca = "certificates/ca.pem"
+# certificate = "certificates/node.pem"
+# key = "certificates/node.key"
+# host = "0.0.0.0"
+# port = 8443
+# allowed_fingerprints = ["REPLACE_WITH_ENROLLED_CLIENT_CERTIFICATE_SHA256"]
+# timeout = 10.0
+# sync_interval = 2.0
+#
+# Followers require role = "follower" and these additional peer fields:
+# publisher_host = "publisher.example.com"
+# publisher_port = 8443
+# publisher_fingerprint = "REPLACE_WITH_PUBLISHER_CERTIFICATE_SHA256"
+# server_hostname = "publisher.example.com"

@@ -38,6 +38,7 @@ class StateUpdate:
     state_data: dict
     timestamp: int
     signatures: dict = field(default_factory=dict)
+    nonce: int = 0
 
     def get_hash(self):
         return hashlib.sha256(
@@ -51,6 +52,7 @@ class StateUpdate:
                     "participants": self.participants,
                     "state_data": self.state_data,
                     "timestamp": self.timestamp,
+                    "nonce": self.nonce,
                 }
             )
         ).digest()
@@ -93,6 +95,7 @@ class StateUpdate:
             "participants": list(self.participants),
             "state_data": deepcopy(self.state_data),
             "timestamp": self.timestamp,
+            "nonce": self.nonce,
             "signatures": {
                 key: signature.to_hex() for key, signature in self.signatures.items()
             },
@@ -232,6 +235,8 @@ class StateValidator:
 
     def validate_state_update(self, update, state, public_keys):
         errors = []
+        if type(update.nonce) is not int or update.nonce < 0:
+            errors.append("Invalid update nonce")
         if type(update.timestamp) is not int or update.timestamp < 0:
             errors.append("Invalid update timestamp")
         if update.sequence_number != state.sequence_number + 1:

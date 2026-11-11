@@ -328,13 +328,15 @@ class CUDAAccelerator(HardwareAccelerator):
                     tensor_b = torch.tensor(b, device=self.device)
                     result = torch.mm(tensor_a, tensor_b).cpu().numpy()
                 else:
-                    result = np.array([])
+                    raise ValueError('Both matrices are required')
             elif operation == "hash_batch":
                 # Hash batch operation
                 batch_data = data.get("data", [])
                 result = self.hash_batch(batch_data)
+            elif operation == 'compute_hash':
+                result = hash_bytes(data['data'],data.get('algorithm','sha256'))
             else:
-                result = None
+                raise ValueError('Unsupported accelerator operation')
             
             execution_time = time.time() - start_time
             throughput = len(data) / execution_time if execution_time > 0 else 0
@@ -343,7 +345,7 @@ class CUDAAccelerator(HardwareAccelerator):
                 success=True,
                 execution_time=execution_time,
                 throughput=throughput,
-                data=result
+                data=result, acceleration_type=(AccelerationType.CPU if operation in {"hash_batch", "compute_hash"} else AccelerationType.CUDA)
             )
             
         except Exception as e:
@@ -353,7 +355,7 @@ class CUDAAccelerator(HardwareAccelerator):
                 execution_time=execution_time,
                 throughput=0,
                 data=None,
-                error_message=str(e)
+                error_message=str(e), acceleration_type=(AccelerationType.CPU if operation in {"hash_batch", "compute_hash"} else AccelerationType.CUDA)
             )
     
     def hash_batch(self, data: List[bytes], algorithm: str = "sha256") -> List[bytes]:

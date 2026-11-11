@@ -340,7 +340,11 @@ class TestMemoryProfiler:
     @pytest.fixture
     def profiler(self):
         """Create a memory profiler."""
-        return MemoryProfiler(enable_tracing=True)
+        profiler = MemoryProfiler(enable_tracing=True)
+        try:
+            yield profiler
+        finally:
+            profiler.stop_tracing()
 
     def test_profiler_creation(self, profiler):
         """Test creating a memory profiler."""
@@ -420,12 +424,16 @@ class TestMemoryManager:
     @pytest.fixture
     def memory_manager(self):
         """Create a memory manager."""
-        return MemoryManager(
+        manager = MemoryManager(
             max_memory_mb=512,
             enable_monitoring=True,
             enable_profiling=False,
             auto_gc=True,
         )
+        try:
+            yield manager
+        finally:
+            manager.cleanup()
 
     def test_memory_manager_creation(self, memory_manager):
         """Test creating a memory manager."""
@@ -645,3 +653,12 @@ class TestMemoryManager:
         pool_stats = pool.get_stats()
         assert pool_stats["allocations"] > 0
         assert pool_stats["deallocations"] > 0
+
+
+def test_monitor_shutdown_interrupts_long_sampling_interval():
+    monitor = MemoryMonitor(update_interval=60)
+    monitor.start()
+    started = time.monotonic()
+    monitor.stop()
+    assert time.monotonic() - started < 1
+    assert not monitor._monitor_thread.is_alive()

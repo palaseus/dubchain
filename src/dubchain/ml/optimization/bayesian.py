@@ -135,7 +135,7 @@ class GaussianProcessOptimizer:
                 kernel=kernel,
                 alpha=1e-6,
                 normalize_y=True,
-                n_restarts_optimizer=10
+                n_restarts_optimizer=2
             )
             
             logger.info("Gaussian Process model initialized")
@@ -173,7 +173,7 @@ class GaussianProcessOptimizer:
             # Bayesian optimization loop
             for iteration in range(self.config.n_iterations):
                 # Fit GP model
-                X = np.array([h['parameters'] for h in self.optimization_history])
+                X = np.asarray([self._dict_to_array(h['parameters']) for h in self.optimization_history],dtype=float)
                 y = np.array([h['score'] for h in self.optimization_history])
                 
                 self.gp_model.fit(X, y)
@@ -319,7 +319,8 @@ class GaussianProcessOptimizer:
         """Convert parameter dictionary to array."""
         array = []
         for param_name in self.config.parameter_bounds.keys():
-            array.append(parameters.get(param_name, 0.0))
+            lower, upper = self.config.parameter_bounds[param_name]
+            array.append((parameters[param_name] - lower) / (upper - lower))
         return np.array(array)
     
     def _array_to_dict(self, array: np.ndarray) -> Dict[str, float]:
