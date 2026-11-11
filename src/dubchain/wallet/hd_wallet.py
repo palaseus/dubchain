@@ -187,7 +187,7 @@ class HDWallet:
         # Validate mnemonic
         from .mnemonic import MnemonicConfig
 
-        config = MnemonicConfig(validate_checksum=False)
+        config = MnemonicConfig()
         validator = MnemonicValidator(config)
         if not validator.validate(mnemonic):
             raise WalletError("Invalid mnemonic phrase")

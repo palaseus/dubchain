@@ -393,6 +393,8 @@ class TestBlock:
         """Test getting total transaction fees."""
         with patch('dubchain.core.block.MerkleTree'):
             mock_regular_tx.get_fee.return_value = 100
+            mock_regular_tx.get_utxos_consumed.return_value = []
+            mock_regular_tx.get_utxos_created.return_value = []
             block = self._create_block_with_patched_validation(mock_header, [mock_coinbase_tx, mock_regular_tx])
             
             utxos = {"utxo1": {"amount": 1000}}

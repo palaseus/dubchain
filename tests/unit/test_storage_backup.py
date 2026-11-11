@@ -9,6 +9,8 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
+from dubchain.storage.database import SQLiteBackend, DatabaseConfig
+
 from dubchain.storage.backup import (
     BackupCompressor,
     BackupConfig,
@@ -99,10 +101,10 @@ class TestBackupManager:
     """Test BackupManager functionality."""
 
     @pytest.fixture
-    def backup_config(self):
+    def backup_config(self, tmp_path):
         """Fixture for backup configuration."""
         return BackupConfig(
-            backup_directory="/tmp/test_backups",
+            backup_directory=str(tmp_path / "backups"),
             max_backups=3,
             compression=False,
             encryption=False,
@@ -110,20 +112,18 @@ class TestBackupManager:
         )
 
     @pytest.fixture
-    def backup_manager(self, backup_config):
-        """Fixture for backup manager."""
-        mock_backend = Mock()
-        return BackupManager(mock_backend, backup_config)
+    def backup_manager(self, backup_config, tmp_path):
+        with SQLiteBackend(
+            DatabaseConfig(database_path=str(tmp_path / "database.db"))
+        ) as backend:
+            with BackupManager(backend, backup_config) as manager:
+                yield manager
 
-    def test_backup_manager_creation(self, backup_config):
-        """Test creating backup manager."""
-        mock_backend = Mock()
-        manager = BackupManager(mock_backend, backup_config)
-
-        assert manager.config == backup_config
-        assert manager.backend == mock_backend
-        assert isinstance(manager._backups, dict)
-        assert manager._running is False
+    def test_backup_manager_creation(self, backup_manager, backup_config):
+        assert backup_manager.config == backup_config
+        assert isinstance(backup_manager.backend, SQLiteBackend)
+        assert isinstance(backup_manager._backups, dict)
+        assert backup_manager._running is False
 
     @patch("os.makedirs")
     def test_backup_manager_initialization(self, mock_makedirs, backup_manager):
@@ -132,20 +132,12 @@ class TestBackupManager:
 
         mock_makedirs.assert_called_once()
 
-    @patch("os.path.getsize")
-    @patch("shutil.copy2")
-    @patch("os.path.exists")
-    def test_create_full_backup(
-        self, mock_exists, mock_copy, mock_getsize, backup_manager
-    ):
-        """Test creating full backup."""
-        mock_exists.return_value = True
-        mock_getsize.return_value = 1024  # Mock file size
-
-        result = backup_manager.create_backup(BackupType.FULL, "test.db")
-
-        assert result is not None
-        assert mock_copy.called
+    def test_create_full_backup(self, backup_manager):
+        backup_manager.backend.execute_query("CREATE TABLE example (id INTEGER)")
+        backup_manager.backend.execute_query("INSERT INTO example VALUES (1)")
+        result = backup_manager.create_backup(BackupType.FULL)
+        assert result.status == BackupStatus.COMPLETED
+        assert BackupValidator.validate_database_backup(result.backup_path)
 
     def test_list_backups(self, backup_manager):
         """Test listing backups."""
@@ -275,7 +267,7 @@ class TestRecoveryPlan:
             rollback_plan=["rollback1"],
         )
 
-        assert recovery_plan.data_loss_risk == "low"
+        assert recovery_plan.data_loss_risk == "unknown"
 
 
 class TestBackupValidator:
@@ -368,6 +360,7 @@ class TestBackupValidator:
         try:
             # Create a minimal SQLite database
             import sqlite3
+
             conn = sqlite3.connect(temp_path)
             cursor = conn.cursor()
             cursor.execute("CREATE TABLE test (id INTEGER)")
@@ -456,16 +449,16 @@ class TestBackupCompressor:
         try:
             # First compress
             BackupCompressor.compress_file(input_path, compressed_path)
-            
+
             # Then decompress
             BackupCompressor.decompress_file(compressed_path, output_path)
-            
+
             # Verify content matches
             with open(input_path, "rb") as f:
                 original_data = f.read()
             with open(output_path, "rb") as f:
                 decompressed_data = f.read()
-            
+
             assert original_data == decompressed_data
         finally:
             for path in [input_path, compressed_path, output_path]:
@@ -475,7 +468,9 @@ class TestBackupCompressor:
     def test_decompress_file_error(self):
         """Test decompressing file with error."""
         with pytest.raises(BackupError, match="Decompression failed"):
-            BackupCompressor.decompress_file("/nonexistent/input", "/nonexistent/output")
+            BackupCompressor.decompress_file(
+                "/nonexistent/input", "/nonexistent/output"
+            )
 
 
 class TestBackupEncryptor:
@@ -490,6 +485,7 @@ class TestBackupEncryptor:
     def test_encryptor_creation_custom_key(self):
         """Test creating encryptor with custom key."""
         from cryptography.fernet import Fernet
+
         key = Fernet.generate_key()
         encryptor = BackupEncryptor(key.decode())
         assert encryptor.key == key.decode()  # Key is stored as string
@@ -497,7 +493,7 @@ class TestBackupEncryptor:
     def test_encrypt_file(self):
         """Test encrypting a file."""
         encryptor = BackupEncryptor()
-        
+
         with tempfile.NamedTemporaryFile(delete=False) as input_file:
             input_file.write(b"test data for encryption")
             input_path = input_file.name
@@ -509,13 +505,13 @@ class TestBackupEncryptor:
             encryptor.encrypt_file(input_path, output_path)
             assert os.path.exists(output_path)
             assert os.path.getsize(output_path) > 0
-            
+
             # Verify content is different (encrypted)
             with open(input_path, "rb") as f:
                 original_data = f.read()
             with open(output_path, "rb") as f:
                 encrypted_data = f.read()
-            
+
             assert original_data != encrypted_data
         finally:
             for path in [input_path, output_path]:
@@ -531,7 +527,7 @@ class TestBackupEncryptor:
     def test_decrypt_file(self):
         """Test decrypting a file."""
         encryptor = BackupEncryptor()
-        
+
         with tempfile.NamedTemporaryFile(delete=False) as input_file:
             input_file.write(b"test data for encryption")
             input_path = input_file.name
@@ -545,16 +541,16 @@ class TestBackupEncryptor:
         try:
             # First encrypt
             encryptor.encrypt_file(input_path, encrypted_path)
-            
+
             # Then decrypt
             encryptor.decrypt_file(encrypted_path, output_path)
-            
+
             # Verify content matches
             with open(input_path, "rb") as f:
                 original_data = f.read()
             with open(output_path, "rb") as f:
                 decrypted_data = f.read()
-            
+
             assert original_data == decrypted_data
         finally:
             for path in [input_path, encrypted_path, output_path]:
@@ -578,11 +574,12 @@ class TestBackupManagerAdvanced:
             yield temp_dir
 
     @pytest.fixture
-    def mock_backend(self):
-        """Fixture for mock database backend."""
-        mock_backend = Mock()
-        mock_backend.config.database_path = "/tmp/test.db"
-        return mock_backend
+    def mock_backend(self, tmp_path):
+        """Use a real database for backup lifecycle checks."""
+        with SQLiteBackend(
+            DatabaseConfig(database_path=str(tmp_path / "database.db"))
+        ) as backend:
+            yield backend
 
     @pytest.fixture
     def backup_config(self, temp_backup_dir):
@@ -622,10 +619,10 @@ class TestBackupManagerAdvanced:
                 status=BackupStatus.RUNNING,
                 created_at=time.time(),
             )
-            
+
             result_path = backup_manager._create_backup_file(backup_info, temp_path)
             assert os.path.exists(result_path)
-            
+
             with open(result_path, "rb") as f:
                 content = f.read()
             assert content == b"test database content"
@@ -642,7 +639,7 @@ class TestBackupManagerAdvanced:
             status=BackupStatus.RUNNING,
             created_at=time.time(),
         )
-        
+
         with pytest.raises(BackupError, match="Database file not found"):
             backup_manager._create_backup_file(backup_info, "/nonexistent/db")
 
@@ -661,8 +658,10 @@ class TestBackupManagerAdvanced:
             is_recoverable=False,
         )
         backup_manager._backups["test_backup"] = backup_info
-        
-        with pytest.raises(RecoveryError, match="Backup test_backup is not recoverable"):
+
+        with pytest.raises(
+            RecoveryError, match="Backup test_backup is not recoverable"
+        ):
             backup_manager.restore_backup("test_backup")
 
     def test_delete_backup_not_found(self, backup_manager):
@@ -672,7 +671,9 @@ class TestBackupManagerAdvanced:
 
     def test_delete_backup_success(self, backup_manager):
         """Test deleting backup successfully."""
-        with tempfile.NamedTemporaryFile(delete=False) as temp_file:
+        with tempfile.NamedTemporaryFile(
+            dir=backup_manager.backup_dir, delete=False
+        ) as temp_file:
             temp_path = temp_file.name
 
         try:
@@ -684,7 +685,7 @@ class TestBackupManagerAdvanced:
                 backup_path=temp_path,
             )
             backup_manager._backups["test_backup"] = backup_info
-            
+
             backup_manager.delete_backup("test_backup")
             assert "test_backup" not in backup_manager._backups
         finally:
@@ -761,15 +762,15 @@ class TestBackupManagerAdvanced:
             is_recoverable=True,
         )
         backup_manager._backups["test_backup"] = backup_info
-        
+
         recovery_plan = backup_manager.create_recovery_plan("test_backup")
         assert isinstance(recovery_plan, RecoveryPlan)
         assert recovery_plan.target_backup == backup_info
         assert recovery_plan.recovery_type == "full_restore"
-        assert recovery_plan.estimated_time == 30.0
-        assert len(recovery_plan.steps) == 5
-        assert len(recovery_plan.rollback_plan) == 3
-        assert recovery_plan.data_loss_risk == "low"
+        assert recovery_plan.estimated_time is None
+        assert len(recovery_plan.steps) == 4
+        assert len(recovery_plan.rollback_plan) == 2
+        assert recovery_plan.data_loss_risk == "unknown"
 
     def test_create_recovery_plan_high_risk(self, backup_manager):
         """Test creating recovery plan for non-recoverable backup."""
@@ -781,21 +782,21 @@ class TestBackupManagerAdvanced:
             is_recoverable=False,
         )
         backup_manager._backups["test_backup"] = backup_info
-        
+
         recovery_plan = backup_manager.create_recovery_plan("test_backup")
         assert recovery_plan.data_loss_risk == "high"
 
     def test_context_manager_auto_backup_enabled(self, mock_backend, backup_config):
         """Test context manager with auto backup enabled."""
         backup_config.auto_backup = True
-        
+
         with BackupManager(mock_backend, backup_config) as manager:
             assert manager._running is True
 
     def test_context_manager_auto_backup_disabled(self, mock_backend, backup_config):
         """Test context manager with auto backup disabled."""
         backup_config.auto_backup = False
-        
+
         with BackupManager(mock_backend, backup_config) as manager:
             assert manager._running is False
 
@@ -810,9 +811,10 @@ class TestBackupManagerAdvanced:
         index_file = backup_manager.backup_dir / "backup_index.json"
         with open(index_file, "w") as f:
             f.write("invalid json")
-        
-        # Should not raise an error
-        backup_manager._load_backup_index()
+
+        with pytest.raises(BackupCorruptionError):
+            backup_manager._load_backup_index()
+        assert index_file.read_text() == "invalid json"
         assert len(backup_manager._backups) == 0
 
     def test_save_backup_index(self, backup_manager):
@@ -824,15 +826,15 @@ class TestBackupManagerAdvanced:
             created_at=time.time(),
         )
         backup_manager._backups["test_backup"] = backup_info
-        
+
         backup_manager._save_backup_index()
-        
+
         index_file = backup_manager.backup_dir / "backup_index.json"
         assert index_file.exists()
-        
+
         with open(index_file, "r") as f:
             data = json.load(f)
-        
+
         assert "backups" in data
         assert len(data["backups"]) == 1
         assert data["backups"][0]["backup_id"] == "test_backup"
@@ -846,9 +848,9 @@ class TestBackupManagerAdvanced:
             created_at=time.time(),
         )
         backup_manager._backups["test_backup"] = backup_info
-        
+
         result = backup_manager.get_backup("test_backup")
         assert result == backup_info
-        
+
         result = backup_manager.get_backup("nonexistent")
         assert result is None

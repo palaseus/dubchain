@@ -150,14 +150,14 @@ class ExtendedKey:
             raise ValueError("Parent fingerprint must be 4 bytes")
         if self.depth < 0 or self.depth > 255:
             raise ValueError("Depth must be between 0 and 255")
-        if self.child_number < 0 or self.child_number > 0x7FFFFFFF:
-            raise ValueError("Child number must be between 0 and 0x7FFFFFFF")
+        if self.child_number < 0 or self.child_number > 0xFFFFFFFF:
+            raise ValueError("Child number must be between 0 and 0xFFFFFFFF")
 
     def fingerprint(self) -> bytes:
         """Get key fingerprint."""
         public_key = PrivateKey.from_bytes(self.key).get_public_key()
         public_key_bytes = public_key.to_bytes()
-        return SHA256Hasher.hash(public_key_bytes).value[:4]
+        return hashlib.new("ripemd160", hashlib.sha256(public_key_bytes).digest()).digest()[:4]
 
     def to_private_key(self) -> PrivateKey:
         """Convert to private key."""
@@ -215,6 +215,8 @@ class HDKeyDerivation(KeyDerivation):
         self, parent_key: bytes, parent_chain_code: bytes, child_number: int
     ) -> Tuple[bytes, bytes]:
         """Derive child key from parent."""
+        if not 0 <= child_number <= 0xFFFFFFFF:
+            raise ValueError("Child number must be a 32-bit unsigned integer")
         if child_number >= 0x80000000:
             # Hardened derivation
             key_data = b"\x00" + parent_key + child_number.to_bytes(4, "big")
@@ -228,7 +230,12 @@ class HDKeyDerivation(KeyDerivation):
         child_key = hmac_result[:32]
         child_chain_code = hmac_result[32:]
 
-        # Add child key to parent key (mod n)
+        # BIP32 rejects invalid tweaks rather than reducing them modulo n.
+        order = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
+        if int.from_bytes(child_key, "big") >= order:
+            raise ValueError("Invalid BIP32 child tweak; use the next child index")
+        if (int.from_bytes(parent_key, "big") + int.from_bytes(child_key, "big")) % order == 0:
+            raise ValueError("Invalid BIP32 zero child key; use the next child index")
         parent_private_key = PrivateKey.from_bytes(parent_key)
         child_private_key = parent_private_key.add_scalar(child_key)
 
@@ -272,9 +279,10 @@ class HDKeyDerivation(KeyDerivation):
         ]
 
         for component, is_hardened in components:
-            parent_fingerprint = SHA256Hasher.hash(
-                PrivateKey.from_bytes(current_key).get_public_key().to_bytes()
-            ).value[:4]
+            parent_public = PrivateKey.from_bytes(current_key).get_public_key().to_bytes()
+            parent_fingerprint = hashlib.new(
+                "ripemd160", hashlib.sha256(parent_public).digest()
+            ).digest()[:4]
 
             current_key, current_chain_code = self._derive_child_key(
                 current_key, current_chain_code, component

@@ -345,15 +345,15 @@ class TestExtendedKey:
 
         # Invalid child number (negative)
         with pytest.raises(
-            ValueError, match="Child number must be between 0 and 0x7FFFFFFF"
+            ValueError, match="Child number must be between 0 and 0xFFFFFFFF"
         ):
             ExtendedKey(key, chain_code, 0, parent_fingerprint, -1)
 
         # Invalid child number (too large)
         with pytest.raises(
-            ValueError, match="Child number must be between 0 and 0x7FFFFFFF"
+            ValueError, match="Child number must be between 0 and 0xFFFFFFFF"
         ):
-            ExtendedKey(key, chain_code, 0, parent_fingerprint, 0x80000000)
+            ExtendedKey(key, chain_code, 0, parent_fingerprint, 0x100000000)
 
     def test_fingerprint(self):
         """Test getting key fingerprint."""

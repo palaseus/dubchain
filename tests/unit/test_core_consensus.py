@@ -3,6 +3,7 @@ Unit tests for core consensus module.
 """
 
 import math
+from dataclasses import replace
 import time
 from unittest.mock import Mock, patch
 
@@ -86,7 +87,7 @@ class TestProofOfWork:
 
     def test_mine_block_success(self, pow_engine, mock_block_header):
         """Test successful block mining."""
-        with patch('time.time', return_value=1000.0):
+        with patch("time.time", return_value=1000.0):
             result = pow_engine.mine_block(mock_block_header, max_nonce=10)
 
         assert result is not None
@@ -105,7 +106,9 @@ class TestProofOfWork:
         """Test block mining timeout."""
         mock_block_header.meets_difficulty.return_value = False
 
-        with patch('time.time', side_effect=[1000.0, 1000.0, 1400.0]):  # 400 seconds elapsed
+        with patch(
+            "time.time", side_effect=[1000.0, 1000.0, 1400.0]
+        ):  # 400 seconds elapsed
             result = pow_engine.mine_block(mock_block_header, max_nonce=1000000)
 
         assert result is None
@@ -166,7 +169,11 @@ class TestProofOfWork:
         result = pow_engine.calculate_difficulty(blocks)
 
         # Should return a valid difficulty within bounds
-        assert pow_engine.config.min_difficulty <= result <= pow_engine.config.max_difficulty
+        assert (
+            pow_engine.config.min_difficulty
+            <= result
+            <= pow_engine.config.max_difficulty
+        )
 
     def test_calculate_difficulty_zero_time_span(self, pow_engine):
         """Test difficulty calculation with zero time span."""
@@ -193,7 +200,11 @@ class TestProofOfWork:
 
         result = pow_engine.calculate_difficulty(blocks, target_block_time=20)
 
-        assert pow_engine.config.min_difficulty <= result <= pow_engine.config.max_difficulty
+        assert (
+            pow_engine.config.min_difficulty
+            <= result
+            <= pow_engine.config.max_difficulty
+        )
 
     def test_estimate_mining_time(self, pow_engine):
         """Test mining time estimation."""
@@ -276,73 +287,121 @@ class TestConsensusEngine:
         assert engine.proof_of_work is not None
         assert isinstance(engine.proof_of_work, ProofOfWork)
 
-    def test_validate_block_success(self, consensus_engine, mock_block, mock_previous_blocks, mock_utxos):
-        """Test successful block validation."""
-        with patch.object(consensus_engine, '_validate_block_structure', return_value=True), \
-             patch.object(consensus_engine, '_validate_block_timing', return_value=True), \
-             patch.object(consensus_engine, '_validate_block_transactions', return_value=True), \
-             patch.object(consensus_engine, '_validate_block_size', return_value=True), \
-             patch.object(consensus_engine.proof_of_work, 'verify_block', return_value=True):
+    def test_validate_block_success(
+        self, consensus_engine, mock_block, mock_previous_blocks, mock_utxos
+    ):
+        genesis = Block.create_genesis_block("owner", 1000, difficulty=0)
+        assert consensus_engine.validate_block(genesis, [], {})
 
-            result = consensus_engine.validate_block(mock_block, mock_previous_blocks, mock_utxos)
-
-            assert result is True
-
-    def test_validate_block_structure_failure(self, consensus_engine, mock_block, mock_previous_blocks, mock_utxos):
+    def test_validate_block_structure_failure(
+        self, consensus_engine, mock_block, mock_previous_blocks, mock_utxos
+    ):
         """Test block validation failure due to structure."""
-        with patch.object(consensus_engine, '_validate_block_structure', return_value=False):
-
-            result = consensus_engine.validate_block(mock_block, mock_previous_blocks, mock_utxos)
+        with patch.object(
+            consensus_engine, "_validate_block_structure", return_value=False
+        ):
+            result = consensus_engine.validate_block(
+                mock_block, mock_previous_blocks, mock_utxos
+            )
 
             assert result is False
 
-    def test_validate_block_proof_of_work_failure(self, consensus_engine, mock_block, mock_previous_blocks, mock_utxos):
+    def test_validate_block_proof_of_work_failure(
+        self, consensus_engine, mock_block, mock_previous_blocks, mock_utxos
+    ):
         """Test block validation failure due to proof of work."""
-        with patch.object(consensus_engine, '_validate_block_structure', return_value=True), \
-             patch.object(consensus_engine.proof_of_work, 'verify_block', return_value=False):
-
-            result = consensus_engine.validate_block(mock_block, mock_previous_blocks, mock_utxos)
+        with (
+            patch.object(
+                consensus_engine, "_validate_block_structure", return_value=True
+            ),
+            patch.object(
+                consensus_engine.proof_of_work, "verify_block", return_value=False
+            ),
+        ):
+            result = consensus_engine.validate_block(
+                mock_block, mock_previous_blocks, mock_utxos
+            )
 
             assert result is False
 
-    def test_validate_block_timing_failure(self, consensus_engine, mock_block, mock_previous_blocks, mock_utxos):
+    def test_validate_block_timing_failure(
+        self, consensus_engine, mock_block, mock_previous_blocks, mock_utxos
+    ):
         """Test block validation failure due to timing."""
-        with patch.object(consensus_engine, '_validate_block_structure', return_value=True), \
-             patch.object(consensus_engine.proof_of_work, 'verify_block', return_value=True), \
-             patch.object(consensus_engine, '_validate_block_timing', return_value=False):
-
-            result = consensus_engine.validate_block(mock_block, mock_previous_blocks, mock_utxos)
+        with (
+            patch.object(
+                consensus_engine, "_validate_block_structure", return_value=True
+            ),
+            patch.object(
+                consensus_engine.proof_of_work, "verify_block", return_value=True
+            ),
+            patch.object(
+                consensus_engine, "_validate_block_timing", return_value=False
+            ),
+        ):
+            result = consensus_engine.validate_block(
+                mock_block, mock_previous_blocks, mock_utxos
+            )
 
             assert result is False
 
-    def test_validate_block_transactions_failure(self, consensus_engine, mock_block, mock_previous_blocks, mock_utxos):
+    def test_validate_block_transactions_failure(
+        self, consensus_engine, mock_block, mock_previous_blocks, mock_utxos
+    ):
         """Test block validation failure due to transactions."""
-        with patch.object(consensus_engine, '_validate_block_structure', return_value=True), \
-             patch.object(consensus_engine.proof_of_work, 'verify_block', return_value=True), \
-             patch.object(consensus_engine, '_validate_block_timing', return_value=True), \
-             patch.object(consensus_engine, '_validate_block_transactions', return_value=False):
-
-            result = consensus_engine.validate_block(mock_block, mock_previous_blocks, mock_utxos)
+        with (
+            patch.object(
+                consensus_engine, "_validate_block_structure", return_value=True
+            ),
+            patch.object(
+                consensus_engine.proof_of_work, "verify_block", return_value=True
+            ),
+            patch.object(consensus_engine, "_validate_block_timing", return_value=True),
+            patch.object(
+                consensus_engine, "_validate_block_transactions", return_value=False
+            ),
+        ):
+            result = consensus_engine.validate_block(
+                mock_block, mock_previous_blocks, mock_utxos
+            )
 
             assert result is False
 
-    def test_validate_block_size_failure(self, consensus_engine, mock_block, mock_previous_blocks, mock_utxos):
+    def test_validate_block_size_failure(
+        self, consensus_engine, mock_block, mock_previous_blocks, mock_utxos
+    ):
         """Test block validation failure due to size."""
-        with patch.object(consensus_engine, '_validate_block_structure', return_value=True), \
-             patch.object(consensus_engine.proof_of_work, 'verify_block', return_value=True), \
-             patch.object(consensus_engine, '_validate_block_timing', return_value=True), \
-             patch.object(consensus_engine, '_validate_block_transactions', return_value=True), \
-             patch.object(consensus_engine, '_validate_block_size', return_value=False):
-
-            result = consensus_engine.validate_block(mock_block, mock_previous_blocks, mock_utxos)
+        with (
+            patch.object(
+                consensus_engine, "_validate_block_structure", return_value=True
+            ),
+            patch.object(
+                consensus_engine.proof_of_work, "verify_block", return_value=True
+            ),
+            patch.object(consensus_engine, "_validate_block_timing", return_value=True),
+            patch.object(
+                consensus_engine, "_validate_block_transactions", return_value=True
+            ),
+            patch.object(consensus_engine, "_validate_block_size", return_value=False),
+        ):
+            result = consensus_engine.validate_block(
+                mock_block, mock_previous_blocks, mock_utxos
+            )
 
             assert result is False
 
-    def test_validate_block_exception_handling(self, consensus_engine, mock_block, mock_previous_blocks, mock_utxos):
+    def test_validate_block_exception_handling(
+        self, consensus_engine, mock_block, mock_previous_blocks, mock_utxos
+    ):
         """Test block validation exception handling."""
-        with patch.object(consensus_engine, '_validate_block_structure', side_effect=Exception("Test error")):
-
-            result = consensus_engine.validate_block(mock_block, mock_previous_blocks, mock_utxos)
+        with patch.object(
+            consensus_engine,
+            "_validate_block_structure",
+            side_effect=Exception("Test error"),
+        ):
+            result = consensus_engine.validate_block(
+                mock_block, mock_previous_blocks, mock_utxos
+            )
 
             assert result is False
 
@@ -385,80 +444,108 @@ class TestConsensusEngine:
 
         assert result is False
 
-    def test_validate_block_timing_success(self, consensus_engine, mock_block, mock_previous_blocks):
+    def test_validate_block_timing_success(
+        self, consensus_engine, mock_block, mock_previous_blocks
+    ):
         """Test successful block timing validation."""
-        result = consensus_engine._validate_block_timing(mock_block, mock_previous_blocks)
+        result = consensus_engine._validate_block_timing(
+            mock_block, mock_previous_blocks
+        )
 
         assert result is True
 
-    def test_validate_block_timing_no_previous_blocks(self, consensus_engine, mock_block):
+    def test_validate_block_timing_no_previous_blocks(
+        self, consensus_engine, mock_block
+    ):
         """Test block timing validation with no previous blocks."""
         result = consensus_engine._validate_block_timing(mock_block, [])
 
         assert result is True
 
-    def test_validate_block_timing_future_block(self, consensus_engine, mock_block, mock_previous_blocks):
+    def test_validate_block_timing_future_block(
+        self, consensus_engine, mock_block, mock_previous_blocks
+    ):
         """Test block timing validation with future block."""
         mock_block.header.timestamp = int(time.time()) + 4000  # Too far in future
 
-        result = consensus_engine._validate_block_timing(mock_block, mock_previous_blocks)
+        result = consensus_engine._validate_block_timing(
+            mock_block, mock_previous_blocks
+        )
 
         assert result is False
 
-    def test_validate_block_timing_old_block(self, consensus_engine, mock_block, mock_previous_blocks):
+    def test_validate_block_timing_old_block(
+        self, consensus_engine, mock_block, mock_previous_blocks
+    ):
         """Test block timing validation with old block."""
         mock_block.header.timestamp = mock_previous_blocks[-1].header.timestamp - 1
 
-        result = consensus_engine._validate_block_timing(mock_block, mock_previous_blocks)
+        result = consensus_engine._validate_block_timing(
+            mock_block, mock_previous_blocks
+        )
 
         assert result is False
 
-    def test_validate_block_timing_too_fast(self, consensus_engine, mock_block, mock_previous_blocks):
+    def test_validate_block_timing_too_fast(
+        self, consensus_engine, mock_block, mock_previous_blocks
+    ):
         """Test block timing validation with too fast block."""
-        mock_block.header.timestamp = mock_previous_blocks[-1].header.timestamp + 0.5  # Less than min interval
+        mock_block.header.timestamp = (
+            mock_previous_blocks[-1].header.timestamp + 0.5
+        )  # Less than min interval
 
-        result = consensus_engine._validate_block_timing(mock_block, mock_previous_blocks)
-
-        assert result is False
-
-    def test_validate_block_transactions_success(self, consensus_engine, mock_block, mock_utxos):
-        """Test successful block transactions validation."""
-        mock_transaction = Mock()
-        mock_transaction.is_valid.return_value = True
-        mock_block.transactions = [mock_transaction]
-
-        result = consensus_engine._validate_block_transactions(mock_block, mock_utxos)
-
-        assert result is True
-        mock_transaction.is_valid.assert_called_once_with(mock_utxos)
-
-    def test_validate_block_transactions_invalid_transaction(self, consensus_engine, mock_block, mock_utxos):
-        """Test block transactions validation with invalid transaction."""
-        mock_transaction = Mock()
-        mock_transaction.is_valid.return_value = False
-        mock_block.transactions = [mock_transaction]
-
-        result = consensus_engine._validate_block_transactions(mock_block, mock_utxos)
+        result = consensus_engine._validate_block_timing(
+            mock_block, mock_previous_blocks
+        )
 
         assert result is False
+
+    def test_validate_block_transactions_success(
+        self, consensus_engine, mock_block, mock_utxos
+    ):
+        block = Block.create_genesis_block("owner", 1000, difficulty=0)
+        utxos = {}
+        assert consensus_engine._validate_block_transactions(block, utxos)
+        assert utxos == {}
+
+    def test_validate_block_transactions_invalid_transaction(
+        self, consensus_engine, mock_block, mock_utxos
+    ):
+        from dubchain.core.transaction import TransactionInput, TransactionOutput
+        from dubchain.crypto.hashing import Hash
+
+        parent = Block.create_genesis_block("owner", 1000, difficulty=0)
+        transaction = Transaction(
+            [TransactionInput(Hash.zero(), 0)], [TransactionOutput(100, "receiver")]
+        )
+        block = Block.create_block(
+            [Transaction.create_coinbase("miner", 1, 1), transaction],
+            parent,
+            difficulty=0,
+        )
+        assert not consensus_engine._validate_block_transactions(block, {})
 
     def test_validate_block_size_success(self, consensus_engine, mock_block):
-        """Test successful block size validation."""
-        result = consensus_engine._validate_block_size(mock_block)
-
-        assert result is True
+        block = Block.create_genesis_block("owner", 1000, difficulty=0)
+        assert consensus_engine._validate_block_size(block)
 
     def test_validate_block_size_too_large(self, consensus_engine, mock_block):
         """Test block size validation with too large block."""
-        mock_block.to_bytes.return_value = b"x" * (consensus_engine.config.max_block_size + 1)
+        mock_block.to_bytes.return_value = b"x" * (
+            consensus_engine.config.max_block_size + 1
+        )
 
         result = consensus_engine._validate_block_size(mock_block)
 
         assert result is False
 
-    def test_validate_block_size_too_many_transactions(self, consensus_engine, mock_block):
+    def test_validate_block_size_too_many_transactions(
+        self, consensus_engine, mock_block
+    ):
         """Test block size validation with too many transactions."""
-        mock_block.transactions = [Mock()] * (consensus_engine.config.max_transactions_per_block + 1)
+        mock_block.transactions = [Mock()] * (
+            consensus_engine.config.max_transactions_per_block + 1
+        )
 
         result = consensus_engine._validate_block_size(mock_block)
 
@@ -474,36 +561,23 @@ class TestConsensusEngine:
 
     def test_calculate_next_difficulty(self, consensus_engine, mock_previous_blocks):
         """Test calculating next difficulty."""
-        with patch.object(consensus_engine.proof_of_work, 'calculate_difficulty', return_value=15) as mock_calc:
-
+        with patch.object(
+            consensus_engine.proof_of_work, "calculate_difficulty", return_value=15
+        ) as mock_calc:
             result = consensus_engine.calculate_next_difficulty(mock_previous_blocks)
 
             assert result == 15
             mock_calc.assert_called_once_with(mock_previous_blocks)
 
     def test_mine_block_success(self, consensus_engine):
-        """Test successful block mining."""
-        mock_transactions = [Mock()]
-        mock_previous_block = Mock()
-        mock_utxos = {"utxo1": {"amount": 1000}}
-
-        # Create a mock block with transactions
-        mock_block = Mock()
-        mock_block.transactions = mock_transactions
-        mock_block.header = Mock()
-
-        with patch.object(consensus_engine, 'calculate_next_difficulty', return_value=10), \
-             patch.object(Block, 'create_block', return_value=mock_block) as mock_create, \
-             patch.object(consensus_engine.proof_of_work, 'mine_block', return_value=Mock()) as mock_mine, \
-             patch.object(consensus_engine, 'validate_block', return_value=True) as mock_validate, \
-             patch.object(Block, '__init__', return_value=None) as mock_block_init:
-
-            result = consensus_engine.mine_block(mock_transactions, mock_previous_block, mock_utxos)
-
-            assert result is not None
-            mock_create.assert_called_once()
-            mock_mine.assert_called_once()
-            mock_validate.assert_called_once()
+        parent = Block.create_genesis_block("owner", 1000, difficulty=0)
+        coinbase = Transaction.create_coinbase("miner", 50 * 10**8, 1)
+        block = consensus_engine.mine_block([coinbase], parent, {})
+        assert block is not None
+        assert block.header.block_height == 1
+        assert block.header.previous_hash == parent.get_hash()
+        assert block.header.meets_difficulty()
+        assert consensus_engine.validate_block(block, [parent], {})
 
     def test_mine_block_mining_failure(self, consensus_engine):
         """Test block mining failure."""
@@ -511,11 +585,18 @@ class TestConsensusEngine:
         mock_previous_block = Mock()
         mock_utxos = {"utxo1": {"amount": 1000}}
 
-        with patch.object(consensus_engine, 'calculate_next_difficulty', return_value=10), \
-             patch.object(Block, 'create_block', return_value=Mock()), \
-             patch.object(consensus_engine.proof_of_work, 'mine_block', return_value=None):
-
-            result = consensus_engine.mine_block(mock_transactions, mock_previous_block, mock_utxos)
+        with (
+            patch.object(
+                consensus_engine, "calculate_next_difficulty", return_value=10
+            ),
+            patch.object(Block, "create_block", return_value=Mock()),
+            patch.object(
+                consensus_engine.proof_of_work, "mine_block", return_value=None
+            ),
+        ):
+            result = consensus_engine.mine_block(
+                mock_transactions, mock_previous_block, mock_utxos
+            )
 
             assert result is None
 
@@ -525,12 +606,19 @@ class TestConsensusEngine:
         mock_previous_block = Mock()
         mock_utxos = {"utxo1": {"amount": 1000}}
 
-        with patch.object(consensus_engine, 'calculate_next_difficulty', return_value=10), \
-             patch.object(Block, 'create_block', return_value=Mock()), \
-             patch.object(consensus_engine.proof_of_work, 'mine_block', return_value=Mock()), \
-             patch.object(consensus_engine, 'validate_block', return_value=False):
-
-            result = consensus_engine.mine_block(mock_transactions, mock_previous_block, mock_utxos)
+        with (
+            patch.object(
+                consensus_engine, "calculate_next_difficulty", return_value=10
+            ),
+            patch.object(Block, "create_block", return_value=Mock()),
+            patch.object(
+                consensus_engine.proof_of_work, "mine_block", return_value=Mock()
+            ),
+            patch.object(consensus_engine, "validate_block", return_value=False),
+        ):
+            result = consensus_engine.mine_block(
+                mock_transactions, mock_previous_block, mock_utxos
+            )
 
             assert result is None
 
@@ -540,9 +628,14 @@ class TestConsensusEngine:
         mock_previous_block = Mock()
         mock_utxos = {"utxo1": {"amount": 1000}}
 
-        with patch.object(consensus_engine, 'calculate_next_difficulty', side_effect=Exception("Test error")):
-
-            result = consensus_engine.mine_block(mock_transactions, mock_previous_block, mock_utxos)
+        with patch.object(
+            consensus_engine,
+            "calculate_next_difficulty",
+            side_effect=Exception("Test error"),
+        ):
+            result = consensus_engine.mine_block(
+                mock_transactions, mock_previous_block, mock_utxos
+            )
 
             assert result is None
 
@@ -586,4 +679,7 @@ class TestConsensusEngine:
         assert result["average_block_time"] == 10.0
         assert result["estimated_hashrate"] > 0
         assert result["target_block_time"] == consensus_engine.config.target_block_time
-        assert result["difficulty_adjustment_interval"] == consensus_engine.config.difficulty_adjustment_interval
+        assert (
+            result["difficulty_adjustment_interval"]
+            == consensus_engine.config.difficulty_adjustment_interval
+        )

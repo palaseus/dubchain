@@ -1,5 +1,10 @@
 # Hardware Acceleration Tests
 
+> 0.3.0: this is an optional diagnostic suite, separate from the verified unit
+> gate. Install `.[dev,cuda]` from the repository root and provision required
+> hardware/services separately. The instructions and workload expectations below
+> are experimental; see [testing scope](../../docs/testing/README.md).
+
 This directory contains comprehensive tests for the hardware acceleration modules.
 
 ## Test Files

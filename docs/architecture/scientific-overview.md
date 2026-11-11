@@ -1,5 +1,10 @@
 # DubChain: A Scientific Overview of Advanced Blockchain Architecture
 
+> 0.3.0 scope: this page contains research designs, illustrative pseudocode or
+> performance targets, not a verified deployment guide. The passing unit gate
+> does not certify these integrations, hardware results or coverage targets.
+> See [verification scope](../testing/README.md) and the current module contracts before use.
+
 ## Abstract
 
 DubChain represents a comprehensive blockchain research platform that implements and extends state-of-the-art distributed systems concepts. This document provides a rigorous scientific analysis of the architectural decisions, theoretical foundations, and implementation strategies employed in DubChain's design.

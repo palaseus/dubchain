@@ -141,8 +141,8 @@ class Microbenchmark:
         for _ in range(self.config.warmup_iterations):
             try:
                 func(*args, **kwargs)
-            except Exception:
-                pass  # Ignore warmup errors
+            except Exception as exc:
+                raise RuntimeError(f"Benchmark {name} failed during warmup") from exc
                 
         # Memory tracking
         process = psutil.Process()
@@ -169,10 +169,7 @@ class Microbenchmark:
                 iter_end = time.perf_counter()
                 times.append(iter_end - iter_start)
             except Exception as e:
-                # Record failed iteration
-                iter_end = time.perf_counter()
-                times.append(iter_end - iter_start)
-                print(f"Warning: Function {name} failed on iteration {iteration}: {e}")
+                raise RuntimeError(f"Benchmark {name} failed on iteration {iteration}") from e
                 
             iteration += 1
             
@@ -507,39 +504,30 @@ class BenchmarkSuite:
         """Run core blockchain benchmarks."""
         print("Running core blockchain benchmarks...")
         
-        # Import here to avoid circular imports
-        from src.dubchain.core.block import Block
-        from src.dubchain.core.transaction import Transaction
-        from src.dubchain.core.blockchain import Blockchain
-        
-        # Block creation benchmark
+        from dubchain.core.block import Block
+        from dubchain.core.transaction import Transaction
+        from dubchain.crypto.signatures import PrivateKey
+
+        sender = PrivateKey.generate()
+        address = sender.get_public_key().to_address()
+        genesis = Block.create_genesis_block(address, 1000, difficulty=0)
+        utxos = {u.get_key(): u for u in genesis.transactions[0].get_utxos_created()}
+        tx = Transaction.create_transfer(sender, "recipient", 900, list(utxos.values()), fee=10)
+
         def create_block():
-            block = Block(
-                index=1,
-                timestamp=time.time(),
-                transactions=[],
-                previous_hash="0",
-                nonce=0
+            return Block.create_block(
+                [Transaction.create_coinbase("miner", 50 * 10**8, 1), tx],
+                genesis, difficulty=0,
             )
-            return block
-            
-        result = self.microbenchmark.benchmark_function(create_block, "block_creation")
-        self.results.append(result)
-        
-        # Transaction validation benchmark
+
         def validate_transaction():
-            tx = Transaction(
-                sender="sender",
-                recipient="recipient", 
-                amount=100,
-                fee=1,
-                timestamp=time.time()
-            )
-            return tx.validate()
-            
-        result = self.microbenchmark.benchmark_function(validate_transaction, "transaction_validation")
-        self.results.append(result)
-        
+            if not tx.is_valid(utxos):
+                raise RuntimeError("Benchmark transaction was rejected")
+            return True
+
+        self.results.append(self.microbenchmark.benchmark_function(create_block, "block_creation"))
+        self.results.append(self.microbenchmark.benchmark_function(validate_transaction, "transaction_validation"))
+
     def _run_consensus_benchmarks(self) -> None:
         """Run consensus mechanism benchmarks."""
         print("Running consensus benchmarks...")

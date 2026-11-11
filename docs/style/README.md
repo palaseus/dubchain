@@ -52,5 +52,5 @@ def mine_block(self, transactions: List[Transaction]) -> Block:
 
 ## Further Reading
 
-- [Development Setup](../development/README.md)
+- [Development Setup](../contributing/README.md)
 - [Contributing Guide](../contributing/README.md)

@@ -20,7 +20,7 @@ class TestShardId:
         """Test creating shard ID."""
         shard_id = ShardId.SHARD_1
         assert shard_id.value == 1
-        assert str(shard_id) == "ShardId.SHARD_1"
+        assert str(shard_id) == str(shard_id.value)
 
     def test_shard_id_comparison(self):
         """Test shard ID comparison."""

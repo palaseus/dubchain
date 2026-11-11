@@ -722,7 +722,15 @@ class TestCacheWarmer:
     def mock_data_source(self):
         """Create mock data source."""
         data_source = Mock(spec=WarmingDataSource)
-        data_source.get_data.return_value = {"key1": "value1", "key2": "value2"}
+        values = {
+            "key1": "value1",
+            "key2": "value2",
+            "key4": "value4",
+            "key5": "value5",
+        }
+        data_source.get_data.side_effect = lambda keys: {
+            key: values[key] for key in keys if key in values
+        }
         data_source.get_frequent_keys.return_value = ["key1", "key2"]
         data_source.get_related_keys.return_value = ["key4", "key5"]
         return data_source

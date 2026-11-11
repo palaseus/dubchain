@@ -294,9 +294,13 @@ class CUDAManager:
     def _execute_cpu_batch_operation(self, operation_func: Callable, data_list: List[Any]) -> List[Any]:
         """Execute CPU batch operation."""
         results = []
-        for data in data_list:
-            result = self._execute_cpu_operation(operation_func, data)
-            results.append(result)
+        for offset in range(0, len(data_list), self.config.chunk_size):
+            chunk = data_list[offset:offset + self.config.chunk_size]
+            result = self._execute_cpu_operation(operation_func, chunk)
+            if isinstance(result, list):
+                results.extend(result)
+            else:
+                results.append(result)
         return results
     
     @contextmanager

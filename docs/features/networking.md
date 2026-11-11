@@ -1,50 +1,43 @@
 # Networking
 
-This document explains the networking implementation in DubChain for peer-to-peer communication.
+The current networking API provides outbound asyncio TCP peers, a connection
+registry, bounded gossip storage and a local topology registry. Transport is
+plaintext; authentication, secure transport, distributed interoperability and
+full anti-entropy synchronization remain integration work.
 
-## Overview
+## Connect and send
 
-The DubChain networking layer provides secure, efficient peer-to-peer communication between nodes in the network. It implements various protocols for message propagation, peer discovery, and connection management.
+This example needs a reachable server speaking DubChain's four-byte length-prefixed
+framing protocol; it is not an HTTP or WebSocket client.
 
-## Networking Architecture
-
-### Components
-
-1. **Peer Management**: Node discovery and connection management
-2. **Gossip Protocol**: Efficient message propagation
-3. **Connection Manager**: Network connection handling
-4. **Message Router**: Message routing and delivery
-
-### Protocols
-
-#### Peer Discovery
-- Kademlia DHT for peer discovery
-- Bootstrap nodes for initial connection
-- Peer reputation system
-
-#### Message Propagation
-- Gossip protocol for block and transaction propagation
-- Flooding for urgent messages
-- Adaptive routing based on network conditions
-
-## Usage Examples
-
-### Basic Networking
 ```python
-# Create network manager
-network = NetworkManager()
+import asyncio
+from dubchain.network import Peer, PeerInfo
 
-# Start networking
-network.start()
+async def main():
+    peer = Peer(PeerInfo(peer_id="remote", address="127.0.0.1", port=8080, public_key=""))
+    try:
+        if not await peer.connect(timeout=5):
+            raise ConnectionError("Peer connection failed")
+        if not await peer.send_message({"type": "ping"}):
+            raise ConnectionError("Message send failed")
+    finally:
+        await peer.disconnect()
 
-# Broadcast message
-network.broadcast(message)
-
-# Send direct message
-network.send_to_peer(peer_id, message)
+# Run only when the remote framed TCP server is available:
+# asyncio.run(main())
 ```
 
-## Further Reading
+`ConnectionManager(ConnectionConfig(), node_id)` owns peer dialing, retry
+accounting, callbacks and maintenance tasks. Await `start()` and always await
+`stop()` during shutdown. `NetworkTopology(TopologyConfig())` records reported
+connections; it does not open sockets. The older graph value object is named
+`TopologyGraph`.
 
-- [Blockchain Fundamentals](../concepts/blockchain.md)
-- [Performance Optimization](../performance/README.md)
+`GossipProtocol(GossipConfig(), node_id)` supports bounded storage, duplicate
+checking, TTL expiry and hop-limited forwarding. Its encryption/compression flags
+are transport preferences, not implemented cryptographic guarantees. Gossip
+payloads must be validated by the consuming blockchain application.
+
+See [detailed API contracts](../modules/network_channels.md) and
+[transport regression tests](../../tests/unit/test_network_channel_regressions.py).

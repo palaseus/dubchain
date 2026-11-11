@@ -14,6 +14,13 @@ from ..crypto.hashing import Hash, SHA256Hasher
 from ..crypto.signatures import PrivateKey, PublicKey, Signature
 
 
+def _encode_optional(value: Optional[bytes]) -> bytes:
+    """Frame optional fields so their position and presence are committed."""
+    if value is None:
+        return b"\x00"
+    return b"\x01" + len(value).to_bytes(4, "big") + value
+
+
 class TransactionType(Enum):
     """Types of transactions."""
 
@@ -44,15 +51,9 @@ class TransactionInput:
             4, byteorder="big"
         )
 
-        if self.signature:
-            data += self.signature.to_bytes()
-
-        if self.public_key:
-            data += self.public_key.to_bytes(compressed=True)
-
-        if self.script_sig:
-            data += len(self.script_sig).to_bytes(4, byteorder="big")
-            data += self.script_sig
+        data += _encode_optional(self.signature.to_bytes() if self.signature else None)
+        data += _encode_optional(self.public_key.to_bytes(compressed=True) if self.public_key else None)
+        data += _encode_optional(self.script_sig)
 
         return data
 
@@ -87,23 +88,15 @@ class TransactionOutput:
 
     def to_bytes(self) -> bytes:
         """Serialize transaction output to bytes."""
+        address = self.recipient_address.encode("utf-8")
         data = (
             self.amount.to_bytes(8, byteorder="big")
-            + len(self.recipient_address).to_bytes(4, byteorder="big")
-            + self.recipient_address.encode("utf-8")
+            + len(address).to_bytes(4, byteorder="big")
+            + address
         )
-
-        if self.script_pubkey:
-            data += len(self.script_pubkey).to_bytes(4, byteorder="big")
-            data += self.script_pubkey
-
-        if self.contract_address:
-            data += len(self.contract_address).to_bytes(4, byteorder="big")
-            data += self.contract_address.encode("utf-8")
-
-        if self.data:
-            data += len(self.data).to_bytes(4, byteorder="big")
-            data += self.data
+        data += _encode_optional(self.script_pubkey)
+        data += _encode_optional(self.contract_address.encode("utf-8") if self.contract_address is not None else None)
+        data += _encode_optional(self.data)
 
         return data
 
@@ -178,7 +171,9 @@ class Transaction:
     def to_bytes(self) -> bytes:
         """Serialize transaction to bytes."""
         data = (
-            self.transaction_type.value.encode("utf-8")
+            b"DUBTX\x01"
+            + bytes([len(self.transaction_type.value)])
+            + self.transaction_type.value.encode("utf-8")
             + self.timestamp.to_bytes(8, byteorder="big")
             + self.nonce.to_bytes(8, byteorder="big")
             + self.gas_limit.to_bytes(8, byteorder="big")
@@ -188,21 +183,18 @@ class Transaction:
         # Add inputs
         data += len(self.inputs).to_bytes(4, byteorder="big")
         for input_tx in self.inputs:
-            data += input_tx.to_bytes()
+            encoded = input_tx.to_bytes()
+            data += len(encoded).to_bytes(4, "big") + encoded
 
         # Add outputs
         data += len(self.outputs).to_bytes(4, byteorder="big")
         for output in self.outputs:
-            data += output.to_bytes()
+            encoded = output.to_bytes()
+            data += len(encoded).to_bytes(4, "big") + encoded
 
         # Add optional data
-        if self.data:
-            data += len(self.data).to_bytes(4, byteorder="big")
-            data += self.data
-
-        if self.contract_code:
-            data += len(self.contract_code).to_bytes(4, byteorder="big")
-            data += self.contract_code
+        data += _encode_optional(self.data)
+        data += _encode_optional(self.contract_code)
 
         return data
 
@@ -231,7 +223,7 @@ class Transaction:
 
     def sign_input(self, input_index: int, private_key: PrivateKey) -> "Transaction":
         """Sign a specific input of the transaction."""
-        if input_index >= len(self.inputs):
+        if not 0 <= input_index < len(self.inputs):
             raise ValueError("Input index out of range")
 
         input_tx = self.inputs[input_index]
@@ -266,7 +258,7 @@ class Transaction:
 
     def verify_signature(self, input_index: int, utxo: UTXO) -> bool:
         """Verify the signature of a specific input."""
-        if input_index >= len(self.inputs):
+        if not 0 <= input_index < len(self.inputs):
             return False
 
         input_tx = self.inputs[input_index]
@@ -314,6 +306,10 @@ class Transaction:
 
             # For non-coinbase transactions, verify signatures and amounts
             if self.transaction_type != TransactionType.COINBASE:
+                consumed = self.get_utxos_consumed()
+                if len(consumed) != len(set(consumed)):
+                    return False
+
                 # Check that all inputs exist
                 for input_tx in self.inputs:
                     utxo_key = (
@@ -394,16 +390,20 @@ class Transaction:
         fee: int = 0,
     ) -> "Transaction":
         """Create a transfer transaction."""
+        if amount <= 0 or fee < 0:
+            raise ValueError("Transfer amount must be positive and fee non-negative")
         sender_public_key = sender_private_key.get_public_key()
         sender_address = sender_public_key.to_address()
 
         # Select UTXOs to spend
         selected_utxos = []
         total_amount = 0
+        selected_keys = set()
 
         for utxo in utxos:
-            if utxo.recipient_address == sender_address:
+            if utxo.recipient_address == sender_address and utxo.get_key() not in selected_keys:
                 selected_utxos.append(utxo)
+                selected_keys.add(utxo.get_key())
                 total_amount += utxo.amount
                 if total_amount >= amount + fee:
                     break

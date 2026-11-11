@@ -1,5 +1,10 @@
 # DubChain Performance Optimization Guide
 
+> 0.3.0 scope: this page contains research designs, illustrative pseudocode or
+> performance targets, not a verified deployment guide. The passing unit gate
+> does not certify these integrations, hardware results or coverage targets.
+> See [verification scope](../testing/README.md) and the current module contracts before use.
+
 ## Overview
 
 This guide provides comprehensive documentation for DubChain's performance optimization system. The optimization framework is designed to deliver measurable, repeatable performance improvements while maintaining correctness, observability, and maintainability.

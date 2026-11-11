@@ -1,0 +1,99 @@
+name: Checks
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - run: python -m pip install -e ".[dev]"
+      - run: ruff check src
+      - run: python -m build
+      - run: python scripts/check_core.py --junitxml=core-results.xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: core-results-${{ matrix.python }}
+          path: core-results.xml
+  full-suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -e ".[dev,api,bridge,ml,cache]"
+      # Keep missing APIs and test failures visible while recording all results.
+      - run: python -m pytest --continue-on-collection-errors --timeout=30 --junitxml=full-results.xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: full-suite-results
+          path: full-results.xml
+
+  cache:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -e ".[dev,cache]"
+      - run: python -m pytest tests/unit/test_cache*.py --timeout=30 --junitxml=cache-results.xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: cache-results
+          path: cache-results.xml
+
+  storage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -e ".[dev]"
+      - run: python scripts/check_storage.py --junitxml=storage-results.xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: storage-results
+          path: storage-results.xml
+
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install -e ".[dev,api,bridge,ml,cache]"
+      - run: python -m pytest tests/unit --timeout=30 --junitxml=unit-results.xml
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: unit-results
+          path: unit-results.xml

@@ -10,6 +10,8 @@ This module provides Graph Neural Network-based network topology optimization in
 - Network health scoring with ML
 """
 
+from __future__ import annotations
+
 import asyncio
 import numpy as np
 import pandas as pd
@@ -115,10 +117,12 @@ class TopologyOptimizationResult:
     health_scores: Dict[str, float]
 
 
-class GNNModel(nn.Module):
+class GNNModel(nn.Module if TORCH_GEOMETRIC_AVAILABLE else object):
     """Graph Neural Network model for topology optimization."""
     
     def __init__(self, config: TopologyConfig, input_dim: int):
+        if not TORCH_GEOMETRIC_AVAILABLE:
+            raise ImportError("Install the neural ML dependencies to use GNNModel")
         super(GNNModel, self).__init__()
         self.config = config
         self.input_dim = input_dim
@@ -126,6 +130,10 @@ class GNNModel(nn.Module):
         self.num_layers = config.num_layers
         self.dropout = config.dropout
         
+        hidden_dim = self.hidden_dim
+        num_layers = self.num_layers
+        dropout = self.dropout
+
         # Build GNN layers
         self.gnn_layers = nn.ModuleList()
         
@@ -155,9 +163,10 @@ class GNNModel(nn.Module):
                 )))
         
         # Output layers
-        self.priority_head = nn.Linear(hidden_dim, 1)
-        self.health_head = nn.Linear(hidden_dim, 1)
-        self.partition_head = nn.Linear(hidden_dim, 1)
+        output_dim = hidden_dim * 8 if config.gnn_model_type == "GAT" else hidden_dim
+        self.priority_head = nn.Linear(output_dim, 1)
+        self.health_head = nn.Linear(output_dim, 1)
+        self.partition_head = nn.Linear(output_dim, 1)
         
     def forward(self, x, edge_index, batch=None):
         """Forward pass through the GNN."""
@@ -181,10 +190,12 @@ class GNNModel(nn.Module):
         }
 
 
-class TopologyDataset(Dataset):
+class TopologyDataset(Dataset if TORCH_GEOMETRIC_AVAILABLE else object):
     """Dataset for topology optimization."""
     
     def __init__(self, topologies: List[NetworkTopology], labels: Optional[List[Dict[str, Any]]] = None):
+        if not TORCH_GEOMETRIC_AVAILABLE:
+            raise ImportError("Install the neural ML dependencies to use TopologyDataset")
         self.topologies = topologies
         self.labels = labels or []
     

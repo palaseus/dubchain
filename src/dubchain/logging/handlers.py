@@ -65,6 +65,8 @@ class FileHandler(LogHandler):
                 # Simple default formatting
                 formatted = f"{entry.timestamp} [{entry.level.value.upper()}] {entry.logger_name}: {entry.message}"
 
+            if getattr(self.stream, "closed", False) is True:
+                return
             self.stream.write(formatted + "\n")
             self.stream.flush()
 
@@ -144,6 +146,8 @@ class RotatingFileHandler(LogHandler):
 
             if self.formatter:
                 formatted = self.formatter.format(entry)
+                if getattr(self.stream, "closed", False) is True:
+                    return
                 self.stream.write(formatted + "\n")
                 self.stream.flush()
 
@@ -259,6 +263,8 @@ class TimedRotatingFileHandler(LogHandler):
 
             if self.formatter:
                 formatted = self.formatter.format(entry)
+                if getattr(self.stream, "closed", False) is True:
+                    return
                 self.stream.write(formatted + "\n")
                 self.stream.flush()
 
@@ -458,6 +464,8 @@ class ConsoleHandler(LogHandler):
                 # Simple default formatting
                 formatted = f"{entry.timestamp} [{entry.level.value.upper()}] {entry.logger_name}: {entry.message}"
 
+            if getattr(self.stream, "closed", False) is True:
+                return
             self.stream.write(formatted + "\n")
             self.stream.flush()
 

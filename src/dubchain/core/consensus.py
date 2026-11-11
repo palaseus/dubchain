@@ -7,7 +7,7 @@ sophisticated difficulty adjustment and validation.
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Dict, List, Optional
 
 from ..crypto.hashing import Hash, SHA256Hasher
@@ -185,6 +185,17 @@ class ConsensusEngine:
             if not self._validate_block_structure(block):
                 return False
 
+            if previous_blocks:
+                previous = previous_blocks[-1]
+                if block.header.previous_hash != previous.get_hash():
+                    return False
+                if block.header.block_height != previous.header.block_height + 1:
+                    return False
+                if block.header.difficulty != self.calculate_next_difficulty(previous_blocks):
+                    return False
+            elif block.header.block_height != 0 or block.header.previous_hash != Hash.zero():
+                return False
+
             # Proof of work validation
             if not self.proof_of_work.verify_block(block):
                 return False
@@ -196,6 +207,13 @@ class ConsensusEngine:
             # Transaction validation
             if not self._validate_block_transactions(block, utxos):
                 return False
+
+            if block.header.block_height > 0:
+                halvings = block.header.block_height // 210000
+                subsidy = (50 * 10**8) >> halvings if halvings < 64 else 0
+                fees = block.get_total_transaction_fees(utxos)
+                if block.get_coinbase_transaction().get_total_output_amount() > subsidy + fees:
+                    return False
 
             # Size validation
             if not self._validate_block_size(block):
@@ -247,11 +265,7 @@ class ConsensusEngine:
 
     def _validate_block_transactions(self, block: Block, utxos: Dict[str, Any]) -> bool:
         """Validate all transactions in the block."""
-        for tx in block.transactions:
-            if not tx.is_valid(utxos):
-                return False
-
-        return True
+        return block.validate_transactions(utxos)
 
     def _validate_block_size(self, block: Block) -> bool:
         """Validate block size limits."""
@@ -265,6 +279,11 @@ class ConsensusEngine:
         if block.header.gas_used > self.config.max_gas_per_block:
             return False
 
+        if block.header.gas_used != block.get_total_gas_used():
+            return False
+        if block.header.gas_used > block.header.gas_limit:
+            return False
+
         return True
 
     def calculate_next_difficulty(self, blocks: List[Block]) -> int:
@@ -276,6 +295,7 @@ class ConsensusEngine:
         transactions: List[Transaction],
         previous_block: Block,
         utxos: Dict[str, Any],
+        previous_blocks: Optional[List[Block]] = None,
     ) -> Optional[Block]:
         """
         Mine a new block with the given transactions.
@@ -290,7 +310,8 @@ class ConsensusEngine:
         """
         try:
             # Calculate difficulty
-            difficulty = self.calculate_next_difficulty([previous_block])
+            history = previous_blocks if previous_blocks is not None else [previous_block]
+            difficulty = self.calculate_next_difficulty(history)
 
             # Create block
             block = Block.create_block(
@@ -299,6 +320,13 @@ class ConsensusEngine:
                 difficulty=difficulty,
                 gas_limit=self.config.max_gas_per_block,
             )
+            block = replace(block, header=replace(
+                block.header,
+                timestamp=max(
+                    block.header.timestamp,
+                    previous_block.header.timestamp + self.config.min_block_interval,
+                ),
+            ))
 
             # Mine the block
             mined_header = self.proof_of_work.mine_block(block.header)
@@ -309,7 +337,7 @@ class ConsensusEngine:
             final_block = Block(header=mined_header, transactions=block.transactions)
 
             # Validate the mined block
-            if not self.validate_block(final_block, [previous_block], utxos):
+            if not self.validate_block(final_block, history, utxos):
                 return None
 
             return final_block

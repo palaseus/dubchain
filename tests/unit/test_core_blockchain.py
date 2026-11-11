@@ -7,10 +7,28 @@ import pytest
 
 from dubchain.core.block import Block
 from dubchain.core.blockchain import Blockchain, BlockchainState
-from dubchain.core.consensus import ConsensusEngine
+from dubchain.core.consensus import ConsensusConfig, ConsensusEngine
 from dubchain.core.transaction import UTXO, Transaction, TransactionType
 from dubchain.crypto.hashing import Hash
+from dubchain.crypto.signatures import PrivateKey
+from dataclasses import replace
 from dubchain.errors.exceptions import ValidationError
+
+
+def _fund(chain):
+    key = PrivateKey.generate()
+    chain.config.min_difficulty = 0
+    chain.config.max_difficulty = 0
+    chain.create_genesis_block(key.get_public_key().to_address(), 1000)
+    return key
+
+
+def _next_block(chain, transactions=()):
+    height = chain.state.block_height + 1
+    coinbase = Transaction.create_coinbase("miner", 50 * 10**8, height)
+    return Block.create_block(
+        [coinbase, *transactions], chain.state.blocks[-1], difficulty=0
+    )
 
 
 class TestBlockchainState:
@@ -163,196 +181,46 @@ class TestBlockchain:
         assert chain.genesis_block is None
 
     def test_initialize_genesis(self, blockchain):
-        """Test initializing genesis block."""
-        mock_genesis = Mock(spec=Block)
-        mock_genesis.header = Mock()
-        mock_genesis.header.block_height = 0
-        mock_genesis.header.timestamp = 1234567890
-        mock_genesis.header.difficulty = 1
-
-        blockchain.initialize_genesis(mock_genesis)
-
-        assert blockchain.genesis_block == mock_genesis
-        assert blockchain.state.block_height == 0
-        assert blockchain.state.last_block_time == 1234567890
+        genesis = Block.create_genesis_block("owner", 1000, difficulty=0)
+        blockchain.initialize_genesis(genesis)
+        assert blockchain.genesis_block == genesis
+        assert blockchain.state.blocks == [genesis]
+        assert blockchain.get_balance("owner") == 1000
 
     def test_add_block(self, blockchain):
-        """Test adding block."""
-        # Setup genesis block
-        genesis = Mock(spec=Block)
-        genesis.header = Mock()
-        genesis.header.block_height = 0
-        genesis.header.timestamp = 1234567890
-        genesis.header.difficulty = 1
-        genesis.get_hash.return_value = Hash.from_hex(
-            "0000000000000000000000000000000000000000000000000000000000000000"
-        )
-        blockchain.initialize_genesis(genesis)
-
-        # Create new block
-        new_block = Mock(spec=Block)
-        new_block.header = Mock()
-        new_block.header.block_height = 1
-        new_block.header.timestamp = 1234567891
-        new_block.header.difficulty = 100
-        new_block.header.previous_hash = Hash.from_hex(
-            "0000000000000000000000000000000000000000000000000000000000000000"
-        )
-        new_block.get_hash.return_value = Hash.from_hex(
-            "1111111111111111111111111111111111111111111111111111111111111111"
-        )
-        # Create mock transactions
-        mock_tx = Mock(spec=Transaction)
-        mock_tx.get_hash.return_value = Hash.from_hex(
-            "5555555555555555555555555555555555555555555555555555555555555555"
-        )
-        mock_tx.get_utxos_consumed.return_value = []
-        mock_tx.get_utxos_created.return_value = []
-        new_block.transactions = [mock_tx]
-        new_block.get_regular_transactions.return_value = []
-
-        # Mock validation
-        with patch.object(blockchain, "_validate_block", return_value=True):
-            result = blockchain.add_block(new_block)
-
-        assert result is True
-        assert new_block in blockchain.state.blocks
+        _fund(blockchain)
+        block = _next_block(blockchain)
+        assert blockchain.add_block(block)
+        assert blockchain.state.blocks[-1] == block
         assert blockchain.state.block_height == 1
 
     def test_add_invalid_block(self, blockchain):
-        """Test adding invalid block."""
-        # Setup genesis block
-        genesis = Mock(spec=Block)
-        genesis.header = Mock()
-        genesis.header.block_height = 0
-        genesis.header.timestamp = 1234567890
-        genesis.header.difficulty = 1
-        genesis.get_hash.return_value = Hash.from_hex(
-            "0000000000000000000000000000000000000000000000000000000000000000"
+        _fund(blockchain)
+        block = _next_block(blockchain)
+        invalid = replace(
+            block, header=replace(block.header, previous_hash=Hash.zero())
         )
-        blockchain.initialize_genesis(genesis)
-
-        # Create invalid block
-        invalid_block = Mock(spec=Block)
-        invalid_block.header = Mock()
-        invalid_block.header.block_height = 1
-        invalid_block.header.timestamp = 1234567891
-        invalid_block.header.difficulty = 100
-        invalid_block.header.previous_hash = Hash.from_hex(
-            "0000000000000000000000000000000000000000000000000000000000000000"
-        )
-        invalid_block.get_hash.return_value = Hash.from_hex(
-            "2222222222222222222222222222222222222222222222222222222222222222"
-        )
-        # Create mock transactions
-        mock_tx = Mock(spec=Transaction)
-        mock_tx.get_hash.return_value = Hash.from_hex(
-            "6666666666666666666666666666666666666666666666666666666666666666"
-        )
-        mock_tx.get_utxos_consumed.return_value = []
-        mock_tx.get_utxos_created.return_value = []
-        invalid_block.transactions = [mock_tx]
-        invalid_block.get_regular_transactions.return_value = []
-
-        # Mock validation failure
-        with patch.object(blockchain, "_validate_block", return_value=False):
-            result = blockchain.add_block(invalid_block)
-            assert result is False
+        assert not blockchain.add_block(invalid)
+        assert len(blockchain.state.blocks) == 1
 
     def test_validate_block(self, blockchain):
-        """Test validating block."""
-        # Setup genesis block
-        genesis = Mock(spec=Block)
-        genesis.header = Mock()
-        genesis.header.block_height = 0
-        genesis.header.timestamp = 1234567890
-        genesis.header.difficulty = 1
-        genesis.get_hash.return_value = Hash.from_hex(
-            "0000000000000000000000000000000000000000000000000000000000000000"
-        )
-        blockchain.initialize_genesis(genesis)
-        blockchain.state.blocks.append(genesis)
-
-        # Create block to validate
-        block = Mock(spec=Block)
-        block.header = Mock()
-        block.header.block_height = 1
-        block.header.timestamp = 1234567891
-        block.header.difficulty = 100
-        block.header.previous_hash = Hash.from_hex(
-            "0000000000000000000000000000000000000000000000000000000000000000"
-        )
-        block.get_hash.return_value = Hash.from_hex(
-            "3333333333333333333333333333333333333333333333333333333333333333"
-        )
-        # Create mock transactions
-        mock_tx = Mock(spec=Transaction)
-        mock_tx.get_hash.return_value = Hash.from_hex(
-            "7777777777777777777777777777777777777777777777777777777777777777"
-        )
-        mock_tx.get_utxos_consumed.return_value = []
-        mock_tx.get_utxos_created.return_value = []
-        block.transactions = [mock_tx]
-        block.get_regular_transactions.return_value = []
-
-        # Mock consensus validation
-        with patch.object(
-            blockchain.consensus_engine, "validate_block", return_value=True
-        ):
-            result = blockchain._validate_block(block)
-
-        assert result is True
+        _fund(blockchain)
+        assert blockchain._validate_block(_next_block(blockchain))
 
     def test_validate_block_invalid(self, blockchain):
-        """Test validating invalid block."""
-        # Setup genesis block
-        genesis = Mock(spec=Block)
-        genesis.header = Mock()
-        genesis.header.block_height = 0
-        genesis.header.timestamp = 1234567890
-        genesis.header.difficulty = 1
-        genesis.get_hash.return_value = Hash.from_hex(
-            "0000000000000000000000000000000000000000000000000000000000000000"
-        )
-        blockchain.initialize_genesis(genesis)
-
-        # Create invalid block
-        block = Mock(spec=Block)
-        block.header = Mock()
-        block.header.block_height = 1
-        block.header.timestamp = 1234567891
-        block.header.difficulty = 100
-        block.header.previous_hash = Hash.from_hex(
-            "4444444444444444444444444444444444444444444444444444444444444444"
-        )  # Wrong previous hash
-        block.get_hash.return_value = Hash.from_hex(
-            "3333333333333333333333333333333333333333333333333333333333333333"
-        )
-        # Create mock transactions
-        mock_tx = Mock(spec=Transaction)
-        mock_tx.get_hash.return_value = Hash.from_hex(
-            "7777777777777777777777777777777777777777777777777777777777777777"
-        )
-        mock_tx.get_utxos_consumed.return_value = []
-        mock_tx.get_utxos_created.return_value = []
-        block.transactions = [mock_tx]
-        block.get_regular_transactions.return_value = []
-
-        result = blockchain._validate_block(block)
-        assert result is False
+        _fund(blockchain)
+        block = _next_block(blockchain)
+        invalid = replace(block, header=replace(block.header, block_height=9))
+        assert not blockchain._validate_block(invalid)
 
     def test_process_transaction(self, blockchain):
-        """Test processing transaction."""
-        transaction = Mock(spec=Transaction)
-        transaction.transaction_id = "tx1"
-        transaction.transaction_type = TransactionType.REGULAR
-
-        # Mock validation
-        with patch.object(blockchain, "validate_transaction", return_value=True):
-            result = blockchain.process_transaction(transaction)
-
-        assert result is True
-        assert transaction in blockchain.state.pending_transactions
+        key = _fund(blockchain)
+        transaction = blockchain.create_transfer_transaction(
+            key, "receiver", 600, fee=10
+        )
+        assert transaction is not None
+        assert blockchain.process_transaction(transaction)
+        assert blockchain.get_pending_transactions() == [transaction]
 
     def test_process_invalid_transaction(self, blockchain):
         """Test processing invalid transaction."""
@@ -378,77 +246,22 @@ class TestBlockchain:
         assert result is True
 
     def test_get_block_by_hash(self, blockchain):
-        """Test getting block by hash."""
-        # Setup genesis block
-        genesis = Mock(spec=Block)
-        genesis.header = Mock()
-        genesis.header.block_height = 0
-        genesis.header.timestamp = 1234567890
-        genesis.header.difficulty = 1
-        genesis.get_hash.return_value = Hash.from_hex(
-            "0000000000000000000000000000000000000000000000000000000000000000"
-        )
-        blockchain.initialize_genesis(genesis)
-        blockchain.state.blocks.append(genesis)
-
-        # Add another block
-        block = Mock(spec=Block)
-        block.header = Mock()
-        block.header.block_height = 1
-        block.get_hash.return_value = Hash.from_hex(
-            "1111111111111111111111111111111111111111111111111111111111111111"
-        )
-        blockchain.state.blocks.append(block)
-
-        # Test getting blocks
-        genesis_result = blockchain.get_block_by_hash(
-            Hash.from_hex(
-                "0000000000000000000000000000000000000000000000000000000000000000"
-            )
-        )
-        block_result = blockchain.get_block_by_hash(
-            Hash.from_hex(
-                "1111111111111111111111111111111111111111111111111111111111111111"
-            )
-        )
-        none_result = blockchain.get_block_by_hash(
-            Hash.from_hex(
-                "9999999999999999999999999999999999999999999999999999999999999999"
-            )
-        )
-
-        assert genesis_result == genesis
-        assert block_result == block
-        assert none_result is None
+        _fund(blockchain)
+        genesis = blockchain.genesis_block
+        block = blockchain.mine_block("miner")
+        assert block is not None
+        assert blockchain.get_block_by_hash(genesis.get_hash()) == genesis
+        assert blockchain.get_block_by_hash(block.get_hash()) == block
+        assert blockchain.get_block_by_hash(Hash.zero()) is None
 
     def test_get_block_by_height(self, blockchain):
-        """Test getting block by height."""
-        # Setup genesis block
-        genesis = Mock(spec=Block)
-        genesis.header = Mock()
-        genesis.header.block_height = 0
-        genesis.header.timestamp = 1234567890
-        genesis.header.difficulty = 1
-        genesis.get_hash.return_value = Hash.from_hex(
-            "0000000000000000000000000000000000000000000000000000000000000000"
-        )
-        blockchain.initialize_genesis(genesis)
-        blockchain.state.blocks.append(genesis)
-
-        # Add another block
-        block = Mock(spec=Block)
-        block.header = Mock()
-        block.header.block_height = 1
-        blockchain.state.blocks.append(block)
-
-        # Test getting blocks
-        genesis_result = blockchain.get_block_by_height(0)
-        block_result = blockchain.get_block_by_height(1)
-        none_result = blockchain.get_block_by_height(2)
-
-        assert genesis_result == genesis
-        assert block_result == block
-        assert none_result is None
+        _fund(blockchain)
+        block = blockchain.mine_block("miner")
+        assert block is not None
+        assert blockchain.get_block_by_height(0) == blockchain.genesis_block
+        assert blockchain.get_block_by_height(1) == block
+        assert blockchain.get_block_by_height(2) is None
+        assert blockchain.get_block_by_height(-1) is None
 
     def test_get_balance(self, blockchain):
         """Test getting balance."""
@@ -489,101 +302,31 @@ class TestBlockchain:
         assert utxo2 in utxos
 
     def test_validate_chain(self, blockchain):
-        """Test validating chain."""
-        # Setup initial chain
-        genesis = Mock(spec=Block)
-        genesis.header = Mock()
-        genesis.header.block_height = 0
-        genesis.header.timestamp = 1234567890
-        genesis.header.difficulty = 1
-        genesis.header.previous_hash = Hash.zero()
-        genesis.header.meets_difficulty.return_value = True
-        genesis._verify_merkle_root.return_value = True
-        genesis.get_hash.return_value = Hash.from_hex(
-            "0000000000000000000000000000000000000000000000000000000000000000"
+        key = _fund(blockchain)
+        transaction = blockchain.create_transfer_transaction(
+            key, "receiver", 600, fee=10
         )
-        blockchain.initialize_genesis(genesis)
-        blockchain.state.blocks.append(genesis)
-
-        # Add some blocks
-        block1 = Mock(spec=Block)
-        block1.header = Mock()
-        block1.header.block_height = 1
-        block1.header.timestamp = 1234567891
-        block1.header.difficulty = 100
-        block1.header.previous_hash = Hash.from_hex(
-            "0000000000000000000000000000000000000000000000000000000000000000"
-        )
-        block1.header.meets_difficulty.return_value = True
-        block1._verify_merkle_root.return_value = True
-        block1.get_hash.return_value = Hash.from_hex(
-            "1111111111111111111111111111111111111111111111111111111111111111"
-        )
-        blockchain.state.blocks.append(block1)
-
-        # Test chain validation
-        result = blockchain.validate_chain()
-        assert result is True
+        assert blockchain.add_transaction(transaction)
+        assert blockchain.mine_block("miner") is not None
+        assert blockchain.validate_chain()
 
     def test_validate_chain_invalid(self, blockchain):
-        """Test validating invalid chain."""
-        # Setup initial chain
-        genesis = Mock(spec=Block)
-        genesis.header = Mock()
-        genesis.header.block_height = 0
-        genesis.header.timestamp = 1234567890
-        genesis.header.difficulty = 1
-        genesis.get_hash.return_value = Hash.from_hex(
-            "0000000000000000000000000000000000000000000000000000000000000000"
+        _fund(blockchain)
+        block = _next_block(blockchain)
+        blockchain.state.blocks.append(
+            replace(block, header=replace(block.header, previous_hash=Hash.zero()))
         )
-        blockchain.initialize_genesis(genesis)
-
-        # Add invalid block
-        invalid_block = Mock(spec=Block)
-        invalid_block.header = Mock()
-        invalid_block.header.block_height = 1
-        invalid_block.header.timestamp = 1234567891
-        invalid_block.header.difficulty = 100
-        blockchain.state.blocks.append(invalid_block)
-
-        # Mock validation failure
-        with patch.object(blockchain, "_validate_block", return_value=False):
-            result = blockchain.validate_chain()
-            assert result is False
+        assert not blockchain.validate_chain()
 
     def test_get_chain_info(self, blockchain):
-        """Test getting chain information."""
-        # Setup genesis block
-        genesis = Mock(spec=Block)
-        genesis.header = Mock()
-        genesis.header.block_height = 0
-        genesis.header.timestamp = 1234567890
-        genesis.header.difficulty = 1
-        genesis.get_hash.return_value = Hash.from_hex(
-            "0000000000000000000000000000000000000000000000000000000000000000"
-        )
-        blockchain.initialize_genesis(genesis)
-        blockchain.state.blocks.append(genesis)
-
-        # Add another block
-        block = Mock(spec=Block)
-        block.header = Mock()
-        block.header.block_height = 1
-        block.header.timestamp = 1234567891
-        block.header.difficulty = 100
-        block.get_hash.return_value = Hash.from_hex(
-            "3333333333333333333333333333333333333333333333333333333333333333"
-        )
-        blockchain.state.blocks.append(block)
-        blockchain.state.total_difficulty += 2**block.header.difficulty
-
+        _fund(blockchain)
+        assert blockchain.mine_block("miner") is not None
         info = blockchain.get_chain_info()
-
+        assert info["block_count"] == 2
         assert info["block_height"] == 1
-        assert info["total_difficulty"] == 1267650600228229401496703205377
+        assert info["utxo_count"] == 2
         assert (
-            info["last_block_hash"]
-            == "3333333333333333333333333333333333333333333333333333333333333333"
+            info["last_block_hash"] == blockchain.state.blocks[-1].get_hash().to_hex()
         )
 
     def test_get_pending_transactions(self, blockchain):
@@ -612,38 +355,10 @@ class TestBlockchain:
         assert len(blockchain.state.pending_transactions) == 0
 
     def test_get_state_snapshot(self, blockchain):
-        """Test getting state snapshot."""
-        # Setup some state
-        genesis = Mock(spec=Block)
-        genesis.header = Mock()
-        genesis.header.block_height = 0
-        genesis.header.timestamp = 1234567890
-        genesis.header.difficulty = 1
-        genesis.get_hash.return_value = Hash.from_hex(
-            "0000000000000000000000000000000000000000000000000000000000000000"
-        )
-        genesis.transactions = []
-        blockchain.initialize_genesis(genesis)
-        blockchain.state.blocks.append(genesis)
-
-        utxo = Mock(spec=UTXO)
-        utxo.get_key.return_value = "utxo_key"
-        utxo.tx_hash = Hash.from_hex(
-            "8888888888888888888888888888888888888888888888888888888888888888"
-        )
-        utxo.output_index = 0
-        utxo.amount = 1000
-        utxo.recipient_address = "address1"
-        utxo.script_pubkey = "script1"
-        utxo.contract_address = None
-        utxo.data = None
-        utxo.block_height = 0
-        blockchain.state.utxos["utxo_key"] = utxo
-
+        _fund(blockchain)
         snapshot = blockchain.export_state()
-
-        assert "blocks" in snapshot
-        assert "utxos" in snapshot
-        assert "pending_transactions" in snapshot
+        assert snapshot["block_height"] == 0
         assert len(snapshot["blocks"]) == 1
         assert len(snapshot["utxos"]) == 1
+        assert snapshot["pending_transactions"] == []
+        assert next(iter(snapshot["utxos"].values()))["amount"] == 1000

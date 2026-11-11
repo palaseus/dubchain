@@ -276,8 +276,11 @@ class LatencyTracker:
         if len(self._latencies[peer_id]) > self._max_samples:
             self._latencies[peer_id] = self._latencies[peer_id][-self._max_samples :]
 
-    def get_average_latency(self, peer_id: str) -> Optional[float]:
+    def get_average_latency(self, peer_id: Optional[str] = None) -> Optional[float]:
         """Get average latency for a peer."""
+        if peer_id is None:
+            samples = [value for values in self._latencies.values() for value in values]
+            return sum(samples) / len(samples) if samples else 0.0
         if peer_id not in self._latencies or not self._latencies[peer_id]:
             return 0.0
 
@@ -803,7 +806,9 @@ class MessageRouter:
         if source_peer not in self.peer_connections:
             return False
 
-        source_peer_obj = self.peer_connections[source_peer]
+        if target_peer not in self.peer_connections:
+            return False
+        target_peer_obj = self.peer_connections[target_peer]
 
         # Create message
         import json
@@ -817,7 +822,7 @@ class MessageRouter:
         }
 
         message_bytes = json.dumps(message_data).encode("utf-8")
-        return await source_peer_obj.send_message(message_bytes)
+        return bool(await target_peer_obj.send_message(message_bytes))
 
     async def _send_multi_hop_message(self, route: RouteInfo, message: Any) -> bool:
         """Send multi-hop message."""
@@ -925,16 +930,7 @@ class MessageRouter:
         stats = self.get_route_stats()
         # Add expected keys for compatibility
         stats["total_peers"] = stats.get("peers_count", 0)
-        # TODO: Implement actual average latency calculation
-        # This would involve:
-        # 1. Collecting latency data from all active routes
-        # 2. Calculating weighted average based on route usage
-        # 3. Handling cases where no latency data is available
-        stats["average_latency"] = (
-            self.latency_tracker.get_average_latency()
-            if hasattr(self.latency_tracker, "get_average_latency")
-            else 0.0
-        )
+        stats["average_latency"] = self.latency_tracker.get_average_latency()
         stats["load_distribution"] = self.load_balancer.get_load_distribution()
         return stats
 

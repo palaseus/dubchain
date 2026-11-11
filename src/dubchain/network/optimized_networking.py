@@ -10,6 +10,7 @@ This module provides performance-optimized networking implementations with:
 
 import asyncio
 import json
+import logging
 import struct
 import threading
 import time
@@ -38,6 +39,8 @@ from .connection_manager import ConnectionManager
 from .gossip import GossipProtocol
 from .message_router import MessageRouter
 from .peer import Peer
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass

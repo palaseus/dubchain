@@ -56,8 +56,13 @@ class MnemonicConfig:
                 f"Word count must be {expected_word_count} for {self.entropy_bits} bits entropy"
             )
 
-        if self.custom_wordlist and len(self.custom_wordlist) != 2048:
+        if self.custom_wordlist is not None and len(self.custom_wordlist) != 2048:
             raise ValueError("Custom wordlist must contain exactly 2048 words")
+        if self.custom_wordlist is not None and (
+            len(set(self.custom_wordlist)) != 2048
+            or any(not word or word != word.strip() or len(word.split()) != 1 for word in self.custom_wordlist)
+        ):
+            raise ValueError("Custom wordlist must contain unique, non-empty words")
 
 
 class WordlistManager:
@@ -70,124 +75,10 @@ class WordlistManager:
 
     def _load_wordlists(self) -> None:
         """Load wordlists for all supported languages."""
-        # For now, we'll use a simplified approach
-        # In a real implementation, you'd load from actual BIP39 wordlists
+        from mnemonic import Mnemonic
 
-        # English wordlist (first 100 words as example)
-        english_words = [
-            "abandon",
-            "ability",
-            "able",
-            "about",
-            "above",
-            "absent",
-            "absorb",
-            "abstract",
-            "absurd",
-            "abuse",
-            "access",
-            "accident",
-            "account",
-            "accuse",
-            "achieve",
-            "acid",
-            "acoustic",
-            "acquire",
-            "across",
-            "act",
-            "action",
-            "actor",
-            "actress",
-            "actual",
-            "adapt",
-            "add",
-            "addict",
-            "address",
-            "adjust",
-            "admit",
-            "adult",
-            "advance",
-            "advice",
-            "aerobic",
-            "affair",
-            "afford",
-            "afraid",
-            "again",
-            "age",
-            "agent",
-            "agree",
-            "ahead",
-            "aim",
-            "air",
-            "airport",
-            "aisle",
-            "alarm",
-            "album",
-            "alcohol",
-            "alert",
-            "alien",
-            "all",
-            "alley",
-            "allow",
-            "almost",
-            "alone",
-            "alpha",
-            "already",
-            "also",
-            "alter",
-            "always",
-            "amateur",
-            "amazing",
-            "among",
-            "amount",
-            "amused",
-            "analyst",
-            "anchor",
-            "ancient",
-            "anger",
-            "angle",
-            "angry",
-            "animal",
-            "ankle",
-            "announce",
-            "annual",
-            "another",
-            "answer",
-            "antenna",
-            "antique",
-            "anxiety",
-            "any",
-            "apart",
-            "apology",
-            "appear",
-            "apple",
-            "approve",
-            "april",
-            "arch",
-            "arctic",
-            "area",
-            "arena",
-            "argue",
-            "arm",
-            "armed",
-            "armor",
-            "army",
-            "around",
-            "arrange",
-            "arrest",
-        ]
-
-        # Extend to 2048 words (in real implementation, load full wordlist)
-        while len(english_words) < 2048:
-            english_words.extend(english_words[: min(100, 2048 - len(english_words))])
-
-        self._wordlists[Language.ENGLISH] = english_words[:2048]
-
-        # For other languages, we'd load actual BIP39 wordlists
-        # For now, we'll use English as fallback
-        for lang in Language:
-            if lang != Language.ENGLISH:
-                self._wordlists[lang] = english_words[:2048]
+        for language in Language:
+            self._wordlists[language] = Mnemonic(language.value).wordlist.copy()
 
     def get_wordlist(self, language: Language) -> List[str]:
         """Get wordlist for language."""
@@ -226,6 +117,8 @@ class MnemonicGenerator:
         """Initialize mnemonic generator."""
         self.config = config or MnemonicConfig()
         self.wordlist_manager = WordlistManager()
+        if self.config.custom_wordlist is not None:
+            self.wordlist_manager._wordlists[self.config.language] = self.config.custom_wordlist.copy()
 
     def generate(self, entropy: Optional[bytes] = None) -> str:
         """Generate mnemonic phrase."""
@@ -241,7 +134,7 @@ class MnemonicGenerator:
         checksum = self._calculate_checksum(entropy)
 
         # Combine entropy and checksum
-        combined = entropy + checksum
+        combined = entropy + bytes([checksum[0] << (8 - self.config.entropy_bits // 32)])
 
         # Convert to word indices
         word_indices = self._bits_to_indices(combined)
@@ -312,6 +205,8 @@ class MnemonicValidator:
         """Initialize mnemonic validator."""
         self.config = config or MnemonicConfig()
         self.wordlist_manager = WordlistManager()
+        if self.config.custom_wordlist is not None:
+            self.wordlist_manager._wordlists[self.config.language] = self.config.custom_wordlist.copy()
 
     def validate(self, mnemonic: str) -> bool:
         """Validate mnemonic phrase."""
@@ -386,7 +281,7 @@ class MnemonicValidator:
             binary = "".join(format(index, "011b") for index in indices)
 
             # Split entropy and checksum
-            entropy_bits = self.config.entropy_bits
+            entropy_bits = len(words) * 11 * 32 // 33
             checksum_bits = len(words) // 3
 
             entropy_binary = binary[:entropy_bits]

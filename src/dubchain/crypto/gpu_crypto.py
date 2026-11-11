@@ -9,6 +9,8 @@ This module provides CUDA-accelerated cryptographic operations including:
 """
 
 import hashlib
+
+from .verification import hash_bytes, verify_batch
 import threading
 import time
 from dataclasses import dataclass
@@ -145,50 +147,13 @@ class GPUCrypto:
             return self._hash_data_cpu(data, algorithm)
 
     def _hash_data_torch(self, data: bytes, algorithm: str) -> bytes:
-        """Hash data using PyTorch CUDA."""
-        # Convert data to tensor (use torch.tensor to avoid non-writable buffer warning)
-        data_tensor = torch.tensor(list(data), dtype=torch.uint8).float()
-        data_tensor = data_tensor.to(self.device)
-
-        # Simple hash simulation using tensor operations
-        # In a real implementation, you'd use proper hash algorithms
-        hash_tensor = torch.sum(
-            data_tensor * torch.arange(len(data_tensor), device=self.device)
-        )
-        hash_tensor = torch.fmod(hash_tensor, 2**32)
-
-        # Convert back to bytes
-        hash_int = int(hash_tensor.item())
-        return hash_int.to_bytes(32, byteorder="big")
+        return hash_bytes(data, algorithm)
 
     def _hash_data_cupy(self, data: bytes, algorithm: str) -> bytes:
-        """Hash data using CuPy CUDA."""
-        # Convert data to CuPy array
-        data_array = cp.frombuffer(data, dtype=cp.uint8)
-
-        # Simple hash simulation using CuPy operations
-        # In a real implementation, you'd use proper hash algorithms
-        hash_value = cp.sum(data_array * cp.arange(len(data_array)))
-        hash_value = hash_value % (2**32)
-
-        # Convert back to bytes
-        hash_int = int(hash_value)
-        return hash_int.to_bytes(32, byteorder="big")
+        return hash_bytes(data, algorithm)
 
     def _hash_data_cpu(self, data: bytes, algorithm: str) -> bytes:
-        """Hash data using CPU."""
-        # Ensure data is bytes
-        if not isinstance(data, bytes):
-            data = bytes(data)
-
-        if algorithm == "sha256":
-            return hashlib.sha256(data).digest()
-        elif algorithm == "sha3_256":
-            return hashlib.sha3_256(data).digest()
-        elif algorithm == "blake2b":
-            return hashlib.blake2b(data).digest()
-        else:
-            return hashlib.sha256(data).digest()
+        return hash_bytes(data, algorithm)
 
     def hash_data_batch_gpu(
         self, data_list: List[bytes], algorithm: str = "sha256"
@@ -225,72 +190,12 @@ class GPUCrypto:
             return [self._hash_data_cpu(data, algorithm) for data in data_list]
 
     def _hash_batch_torch(self, data_list: List[bytes], algorithm: str) -> List[bytes]:
-        """Hash batch using PyTorch CUDA."""
-        results = []
-
-        # Process in chunks to manage memory
-        chunk_size = self.config.batch_size
-        for i in range(0, len(data_list), chunk_size):
-            chunk = data_list[i : i + chunk_size]
-
-            # Convert chunk to tensor
-            max_len = max(len(data) for data in chunk)
-            padded_data = []
-
-            for data in chunk:
-                padded = data + b"\x00" * (max_len - len(data))
-                padded_data.append(padded)
-
-            # Create batch tensor (use torch.tensor to avoid non-writable buffer warning)
-            batch_data = b"".join(padded_data)
-            batch_tensor = torch.tensor(list(batch_data), dtype=torch.uint8)
-            batch_tensor = batch_tensor.view(len(chunk), max_len).float()
-            batch_tensor = batch_tensor.to(self.device)
-
-            # Batch hash computation
-            hash_tensor = torch.sum(
-                batch_tensor * torch.arange(max_len, device=self.device), dim=1
-            )
-            hash_tensor = torch.fmod(hash_tensor, 2**32)
-
-            # Convert back to bytes
-            for hash_val in hash_tensor:
-                hash_int = int(hash_val.item())
-                results.append(hash_int.to_bytes(32, byteorder="big"))
-
-        return results
+        """Use real digests until a verified GPU kernel is available."""
+        return [hash_bytes(data, algorithm) for data in data_list]
 
     def _hash_batch_cupy(self, data_list: List[bytes], algorithm: str) -> List[bytes]:
-        """Hash batch using CuPy CUDA."""
-        results = []
-
-        # Process in chunks to manage memory
-        chunk_size = self.config.batch_size
-        for i in range(0, len(data_list), chunk_size):
-            chunk = data_list[i : i + chunk_size]
-
-            # Convert chunk to CuPy arrays
-            max_len = max(len(data) for data in chunk)
-            padded_data = []
-
-            for data in chunk:
-                padded = data + b"\x00" * (max_len - len(data))
-                padded_data.append(padded)
-
-            # Create batch array
-            batch_array = cp.frombuffer(b"".join(padded_data), dtype=cp.uint8)
-            batch_array = batch_array.reshape(len(chunk), max_len)
-
-            # Batch hash computation
-            hash_array = cp.sum(batch_array * cp.arange(max_len), axis=1)
-            hash_array = hash_array % (2**32)
-
-            # Convert back to bytes
-            for hash_val in hash_array:
-                hash_int = int(hash_val)
-                results.append(hash_int.to_bytes(32, byteorder="big"))
-
-        return results
+        """Use real digests until a verified GPU kernel is available."""
+        return [hash_bytes(data, algorithm) for data in data_list]
 
     def verify_signatures_gpu(
         self, verifications: List[Tuple[bytes, bytes, bytes, str]]
@@ -326,107 +231,19 @@ class GPUCrypto:
     def _verify_signatures_cpu(
         self, verifications: List[Tuple[bytes, bytes, bytes, str]]
     ) -> List[bool]:
-        """Verify signatures using CPU."""
-        results = []
-        for verification in verifications:
-            if len(verification) == 4:
-                message, signature, public_key, algorithm = verification
-                # Simple verification (placeholder)
-                result = (
-                    len(signature) == 64 and len(public_key) == 33 and len(message) > 0
-                )
-                results.append(result)
-            else:
-                # Handle malformed verification data
-                results.append(False)
-        return results
+        return verify_batch(verifications)
 
     def _verify_signatures_torch(
         self, verifications: List[Tuple[bytes, bytes, bytes, str]]
     ) -> List[bool]:
-        """Verify signatures using PyTorch CUDA."""
-        results = []
-
-        # Process in chunks
-        chunk_size = self.config.batch_size
-        for i in range(0, len(verifications), chunk_size):
-            chunk = verifications[i : i + chunk_size]
-
-            # Extract data
-            messages = [v[0] for v in chunk]
-            signatures = [v[1] for v in chunk]
-            public_keys = [v[2] for v in chunk]
-
-            # Convert to tensors
-            max_msg_len = max(len(msg) for msg in messages)
-            max_sig_len = max(len(sig) for sig in signatures)
-            max_key_len = max(len(key) for key in public_keys)
-
-            # Pad and create tensors
-            msg_tensor = torch.zeros(len(chunk), max_msg_len, dtype=torch.uint8)
-            sig_tensor = torch.zeros(len(chunk), max_sig_len, dtype=torch.uint8)
-            key_tensor = torch.zeros(len(chunk), max_key_len, dtype=torch.uint8)
-
-            for j, (msg, sig, key) in enumerate(zip(messages, signatures, public_keys)):
-                msg_tensor[j, : len(msg)] = torch.tensor(list(msg), dtype=torch.uint8)
-                sig_tensor[j, : len(sig)] = torch.tensor(list(sig), dtype=torch.uint8)
-                key_tensor[j, : len(key)] = torch.tensor(list(key), dtype=torch.uint8)
-
-            # Move to GPU
-            msg_tensor = msg_tensor.to(self.device)
-            sig_tensor = sig_tensor.to(self.device)
-            key_tensor = key_tensor.to(self.device)
-
-            # Batch verification (simplified)
-            msg_checks = torch.sum(msg_tensor, dim=1) > 0
-            sig_checks = torch.sum(sig_tensor, dim=1) > 0
-            key_checks = torch.sum(key_tensor, dim=1) > 0
-
-            chunk_results = msg_checks & sig_checks & key_checks
-            results.extend(chunk_results.cpu().tolist())
-
-        return results
+        """Use cryptographic verification until a verified GPU kernel is available."""
+        return verify_batch(verifications)
 
     def _verify_signatures_cupy(
         self, verifications: List[Tuple[bytes, bytes, bytes, str]]
     ) -> List[bool]:
-        """Verify signatures using CuPy CUDA."""
-        results = []
-
-        # Process in chunks
-        chunk_size = self.config.batch_size
-        for i in range(0, len(verifications), chunk_size):
-            chunk = verifications[i : i + chunk_size]
-
-            # Extract data
-            messages = [v[0] for v in chunk]
-            signatures = [v[1] for v in chunk]
-            public_keys = [v[2] for v in chunk]
-
-            # Convert to CuPy arrays
-            max_msg_len = max(len(msg) for msg in messages)
-            max_sig_len = max(len(sig) for sig in signatures)
-            max_key_len = max(len(key) for key in public_keys)
-
-            # Pad and create arrays
-            msg_array = cp.zeros((len(chunk), max_msg_len), dtype=cp.uint8)
-            sig_array = cp.zeros((len(chunk), max_sig_len), dtype=cp.uint8)
-            key_array = cp.zeros((len(chunk), max_key_len), dtype=cp.uint8)
-
-            for j, (msg, sig, key) in enumerate(zip(messages, signatures, public_keys)):
-                msg_array[j, : len(msg)] = cp.frombuffer(msg, dtype=cp.uint8)
-                sig_array[j, : len(sig)] = cp.frombuffer(sig, dtype=cp.uint8)
-                key_array[j, : len(key)] = cp.frombuffer(key, dtype=cp.uint8)
-
-            # Batch verification (simplified)
-            msg_checks = cp.sum(msg_array, axis=1) > 0
-            sig_checks = cp.sum(sig_array, axis=1) > 0
-            key_checks = cp.sum(key_array, axis=1) > 0
-
-            chunk_results = msg_checks & sig_checks & key_checks
-            results.extend(chunk_results.tolist())
-
-        return results
+        """Use cryptographic verification until a verified GPU kernel is available."""
+        return verify_batch(verifications)
 
     def _update_metrics(self, operation_time: float, is_gpu: bool):
         """Update performance metrics."""

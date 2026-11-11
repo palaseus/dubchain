@@ -1,7 +1,6 @@
 """Tests for distributed cache implementations."""
 
 import json
-import pickle
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -97,13 +96,11 @@ class TestDistributedCache:
         """Test distributed cache initialization."""
         cache = mock_distributed_cache
         assert cache.config.name == "test_cache"
-        assert (
-            cache._serializer == pickle
-        )  # Should use pickle when serialization enabled
+        assert cache._serializer == json  # External cache values use data-only JSON.
         assert cache._compressor is None  # Should be None when compression disabled
 
-    def test_distributed_cache_serializer_pickle(self):
-        """Test distributed cache with pickle serializer."""
+    def test_distributed_cache_serializer_json(self):
+        """Test distributed cache with the data-only JSON serializer."""
         config = CacheConfig(
             name="test_cache",
             policy=CachePolicy(
@@ -124,7 +121,7 @@ class TestDistributedCache:
                 return Mock()
 
         cache = TestDistributedCache(config)
-        assert cache._serializer == pickle  # Should use pickle by default
+        assert cache._serializer == json  # Use JSON by default
 
     def test_distributed_cache_compressor_enabled(self):
         """Test distributed cache with compression enabled."""
@@ -247,6 +244,7 @@ class TestDistributedCache:
     def test_distributed_cache_set_without_ttl(self, mock_distributed_cache):
         """Test set operation without TTL."""
         cache = mock_distributed_cache
+        cache.config.policy.default_ttl = None
         test_data = {"key": "value"}
 
         with patch.object(cache, "_execute_command") as mock_execute:
@@ -262,9 +260,10 @@ class TestDistributedCache:
         test_data = {"key": "value"}
         tags = {"tag1", "tag2"}
 
-        with patch.object(cache, "_execute_command") as mock_execute, patch.object(
-            cache, "_store_tags"
-        ) as mock_store_tags:
+        with (
+            patch.object(cache, "_execute_command") as mock_execute,
+            patch.object(cache, "_store_tags") as mock_store_tags,
+        ):
             cache.set("test_key", test_data, tags=tags)
             mock_store_tags.assert_called_once()
 
@@ -299,9 +298,10 @@ class TestDistributedCache:
         """Test delete operation with tag cleanup."""
         cache = mock_distributed_cache
 
-        with patch.object(cache, "_execute_command", return_value=1), patch.object(
-            cache, "_cleanup_tags"
-        ) as mock_cleanup:
+        with (
+            patch.object(cache, "_execute_command", return_value=1),
+            patch.object(cache, "_cleanup_tags") as mock_cleanup,
+        ):
             cache.delete("test_key")
             mock_cleanup.assert_called_once()
 
@@ -377,7 +377,9 @@ class TestDistributedCache:
         cache = mock_distributed_cache
 
         with patch.object(
-            cache, "_execute_command", return_value=["key1", "key2", "key3"]
+            cache,
+            "_execute_command",
+            return_value=["test_cache:key1", "test_cache:key2", "test_cache:key3"],
         ):
             size = cache.size()
             assert size == 3
@@ -900,6 +902,7 @@ class TestMemcachedCache:
         mock_client_instance.get.return_value = None
         mock_client_instance.flush_all.return_value = True
 
+        memcached_config.backend_config["memcached"]["allow_flush_all"] = True
         cache = MemcachedCache(memcached_config)
         cache.clear()
 
@@ -913,6 +916,7 @@ class TestMemcachedCache:
         mock_client_instance.get.return_value = None
         mock_client_instance.flush_all.side_effect = Exception("Clear failed")
 
+        memcached_config.backend_config["memcached"]["allow_flush_all"] = True
         cache = MemcachedCache(memcached_config)
 
         with pytest.raises(CacheError, match="Failed to clear Memcached cache"):
@@ -926,10 +930,8 @@ class TestMemcachedCache:
         mock_client_instance.get.return_value = None
 
         cache = MemcachedCache(memcached_config)
-        size = cache.size()
-
-        # Memcached doesn't provide direct size, returns 0
-        assert size == 0
+        with pytest.raises(CacheError, match="Memcached does not support"):
+            cache.size()
 
     @patch("pymemcache.Client")
     def test_memcached_cache_keys(self, mock_client, memcached_config):
@@ -939,10 +941,8 @@ class TestMemcachedCache:
         mock_client_instance.get.return_value = None
 
         cache = MemcachedCache(memcached_config)
-        keys = cache.keys()
-
-        # Memcached doesn't provide direct keys listing, returns empty list
-        assert keys == []
+        with pytest.raises(CacheError, match="Memcached does not support"):
+            cache.keys()
 
     @patch("pymemcache.Client")
     def test_memcached_cache_invalidate_by_tag(self, mock_client, memcached_config):
@@ -952,10 +952,8 @@ class TestMemcachedCache:
         mock_client_instance.get.return_value = None
 
         cache = MemcachedCache(memcached_config)
-        result = cache.invalidate_by_tag("tag1")
-
-        # Memcached doesn't support tag invalidation, returns 0
-        assert result == 0
+        with pytest.raises(CacheError, match="Memcached does not support"):
+            cache.invalidate_by_tag("tag1")
 
     @patch("pymemcache.Client")
     def test_memcached_cache_invalidate_by_pattern(self, mock_client, memcached_config):
@@ -965,10 +963,8 @@ class TestMemcachedCache:
         mock_client_instance.get.return_value = None
 
         cache = MemcachedCache(memcached_config)
-        result = cache.invalidate_by_pattern("key*")
-
-        # Memcached doesn't support pattern invalidation, returns 0
-        assert result == 0
+        with pytest.raises(CacheError, match="Memcached does not support"):
+            cache.invalidate_by_pattern("key*")
 
     @patch("pymemcache.Client")
     def test_memcached_cache_health_check_healthy(self, mock_client, memcached_config):

@@ -6,6 +6,7 @@ using GPU acceleration and parallel processing for maximum speed.
 """
 
 import time
+import uuid
 import threading
 import concurrent.futures
 import ast

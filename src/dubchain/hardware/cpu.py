@@ -9,6 +9,8 @@ This module provides CPU SIMD optimizations including:
 """
 
 import time
+
+from ..crypto.verification import hash_bytes, verify_signature_bytes
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -28,6 +30,7 @@ except ImportError:
 
 from .base import (
     HardwareAccelerator,
+    AccelerationResult,
     AccelerationConfig,
     AccelerationStatus,
     PerformanceMetrics,
@@ -121,23 +124,10 @@ class CPUBatchProcessor(BatchProcessor):
             return SIMDType.NONE
         
         try:
-            # Check CPU features
-            cpu_features = np.show_config()
-            features_str = str(cpu_features).lower()
-            
-            if "avx512" in features_str and self.config.enable_avx512:
-                return SIMDType.AVX512
-            elif "avx2" in features_str and self.config.enable_avx2:
-                return SIMDType.AVX2
-            elif "avx" in features_str and self.config.enable_avx:
-                return SIMDType.AVX
-            elif "sse4" in features_str and self.config.enable_sse4:
-                return SIMDType.SSE4
-            elif "neon" in features_str and self.config.enable_neon:
-                return SIMDType.NEON
-            else:
-                return SIMDType.NONE
-                
+            # NumPy selects the supported instructions for each operation.
+            # Report the portable path rather than guessing from printed build info.
+            return SIMDType.NONE
+
         except Exception:
             return SIMDType.NONE
     
@@ -201,97 +191,18 @@ class CPUBatchProcessor(BatchProcessor):
             raise
     
     def _process_avx512(self, arrays: List[np.ndarray]) -> List[np.ndarray]:
-        """Process using AVX-512 SIMD."""
-        # AVX-512 can process 16 floats at once
-        results = []
-        for array in arrays:
-            # Pad array to multiple of 16
-            padded_size = ((len(array) + 15) // 16) * 16
-            padded = np.zeros(padded_size, dtype=np.float32)
-            padded[:len(array)] = array
-            
-            # Process in chunks of 16
-            result = np.zeros_like(padded)
-            # Use NumPy for actual vectorized operations
-            if NUMPY_AVAILABLE:
-                data_array = np.array(data, dtype=np.float64)
-                # Vectorized operation: multiply by 2 and add 1
-                result_array = data_array * 2.0 + 1.0
-                return result_array.tolist()
-            else:
-                # Fallback to manual vectorization
-                for i in range(0, len(padded), 16):
-                    chunk = padded[i:i+16]
-                    # Actual vectorized computation
-                    result[i:i+16] = [x * 2.0 + 1.0 for x in chunk]
-            
-            results.append(result[:len(array)])
-        
-        return results
-    
+        """Use NumPy's CPU dispatch for each array, retaining batch boundaries."""
+        return [array * 2.0 + 1.0 for array in arrays]
+
     def _process_avx2(self, arrays: List[np.ndarray]) -> List[np.ndarray]:
-        """Process using AVX2 SIMD."""
-        # AVX2 can process 8 floats at once
-        results = []
-        for array in arrays:
-            # Pad array to multiple of 8
-            padded_size = ((len(array) + 7) // 8) * 8
-            padded = np.zeros(padded_size, dtype=np.float32)
-            padded[:len(array)] = array
-            
-            # Process in chunks of 8
-            result = np.zeros_like(padded)
-            # Use NumPy for actual vectorized operations
-            if NUMPY_AVAILABLE:
-                data_array = np.array(data, dtype=np.float64)
-                # Vectorized operation: multiply by 2 and add 1
-                result_array = data_array * 2.0 + 1.0
-                return result_array.tolist()
-            else:
-                # Fallback to manual vectorization
-                for i in range(0, len(padded), 8):
-                    chunk = padded[i:i+8]
-                    # Actual vectorized computation
-                    result[i:i+8] = [x * 2.0 + 1.0 for x in chunk]
-            
-            results.append(result[:len(array)])
-        
-        return results
-    
+        return self._process_avx512(arrays)
+
     def _process_avx(self, arrays: List[np.ndarray]) -> List[np.ndarray]:
-        """Process using AVX SIMD."""
-        # AVX can process 8 floats at once
-        return self._process_avx2(arrays)
-    
+        return self._process_avx512(arrays)
+
     def _process_sse4(self, arrays: List[np.ndarray]) -> List[np.ndarray]:
-        """Process using SSE4 SIMD."""
-        # SSE4 can process 4 floats at once
-        results = []
-        for array in arrays:
-            # Pad array to multiple of 4
-            padded_size = ((len(array) + 3) // 4) * 4
-            padded = np.zeros(padded_size, dtype=np.float32)
-            padded[:len(array)] = array
-            
-            # Process in chunks of 4
-            result = np.zeros_like(padded)
-            # Use NumPy for actual vectorized operations
-            if NUMPY_AVAILABLE:
-                data_array = np.array(data, dtype=np.float64)
-                # Vectorized operation: multiply by 2 and add 1
-                result_array = data_array * 2.0 + 1.0
-                return result_array.tolist()
-            else:
-                # Fallback to manual vectorization
-                for i in range(0, len(padded), 4):
-                    chunk = padded[i:i+4]
-                    # Actual vectorized computation
-                    result[i:i+4] = [x * 2.0 + 1.0 for x in chunk]
-            
-            results.append(result[:len(array)])
-        
-        return results
-    
+        return self._process_avx512(arrays)
+
     def _process_neon(self, arrays: List[np.ndarray]) -> List[np.ndarray]:
         """Process using ARM NEON SIMD."""
         # NEON can process 4 floats at once
@@ -411,7 +322,6 @@ class CPUAccelerator(HardwareAccelerator):
     
     def execute_operation(self, operation: str, data: Dict[str, Any]) -> 'AccelerationResult':
         """Execute an operation with given data."""
-        from ..performance.metrics import AccelerationResult
         
         start_time = time.time()
         
@@ -427,7 +337,7 @@ class CPUAccelerator(HardwareAccelerator):
             elif operation == "hash_batch":
                 # Hash batch operation
                 batch_data = data.get("data", [])
-                result = [hash(item) for item in batch_data]
+                result = [hash_bytes(item, data.get("algorithm", "sha256")) for item in batch_data]
             else:
                 result = None
             
@@ -448,7 +358,7 @@ class CPUAccelerator(HardwareAccelerator):
                 execution_time=execution_time,
                 throughput=0,
                 data=None,
-                error=str(e)
+                error_message=str(e)
             )
     
     def get_device_info(self) -> Dict[str, Any]:
@@ -506,7 +416,7 @@ class CPUAccelerator(HardwareAccelerator):
         
         start_time = time.time()
         try:
-            results = self.batch_processor.process_batch(data)
+            results = [hash_bytes(item, algorithm) for item in data]
             duration_ms = (time.time() - start_time) * 1000
             self._record_operation(duration_ms, True)
             return results
@@ -516,40 +426,16 @@ class CPUAccelerator(HardwareAccelerator):
             ErrorHandler.handle_error(e, "CPU hash batch")
             raise
     
-    def verify_signatures_batch(self, signatures: List[bytes], messages: List[bytes]) -> List[bool]:
-        """Verify batch of signatures using CPU SIMD."""
-        if not self.is_available():
-            raise RuntimeError("CPU accelerator not available")
-        
-        start_time = time.time()
-        try:
-            # This is a simplified example - real implementation would use
-            # actual signature verification algorithms
-            results = []
-            for sig, msg in zip(signatures, messages):
-                # Implement actual signature verification logic
-                try:
-                    # Basic signature format validation
-                    if len(sig) != 64 or len(msg) == 0:
-                        result = False
-                    else:
-                        # Additional validation: check signature components are non-zero
-                        r = int.from_bytes(sig[:32], 'big')
-                        s = int.from_bytes(sig[32:], 'big')
-                        result = r > 0 and s > 0
-                except Exception:
-                    result = False
-                results.append(result)
-            
-            duration_ms = (time.time() - start_time) * 1000
-            self._record_operation(duration_ms, True)
-            return results
-            
-        except Exception as e:
-            duration_ms = (time.time() - start_time) * 1000
-            self._record_operation(duration_ms, False)
-            ErrorHandler.handle_error(e, "CPU signature verification")
-            raise
+    def verify_signatures_batch(self, signatures: List[bytes], messages: List[bytes], public_keys: Optional[List[bytes]] = None) -> List[bool]:
+        """Verify signatures against explicit keys; absent keys cannot authenticate."""
+        if len(signatures) != len(messages):
+            raise ValueError("Signature and message counts must match")
+        if public_keys is None:
+            return [False] * len(signatures)
+        if len(public_keys) != len(signatures):
+            raise ValueError("Public key count must match signature count")
+        return [verify_signature_bytes(msg, sig, key)
+                for sig, msg, key in zip(signatures, messages, public_keys)]
     
     def get_performance_stats(self) -> Dict[str, Any]:
         """Get CPU performance statistics."""

@@ -1,655 +1,779 @@
-"""
-Advanced Database Indexing System for DubChain
+"""SQLite index lifecycle and explicit in-memory lookup indexes.
 
-This module provides comprehensive indexing capabilities including:
-- Multi-dimensional indexes
-- Full-text search indexes
-- Composite indexes
-- Partial indexes
-- Index optimization and maintenance
+SQLite maintains persistent indexes when rows change. Standalone indexes manage
+caller-supplied postings; the ordered implementation uses a sorted key list,
+not a simulated database or a claim of a balanced Python B-tree.
 """
 
-import json
-import time
-from dataclasses import dataclass, field
-from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple, Union
-import threading
+from abc import ABC, abstractmethod
+from bisect import bisect_left, bisect_right, insort
 from collections import defaultdict
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from enum import Enum
+import math
+import re
+import sys
+import threading
+import time
+import weakref
 
-from ..errors import ClientError
-from ..logging import get_logger
+from .database import DatabaseError, SQLiteBackend
 
-logger = get_logger(__name__)
+
+class IndexError(DatabaseError):
+    """An index operation could not be completed."""
+
+
+class IndexNotFoundError(IndexError):
+    pass
+
 
 class IndexType(Enum):
-    """Types of indexes."""
-    B_TREE = "btree"
+    B_TREE = "b_tree"
     HASH = "hash"
-    FULL_TEXT = "fulltext"
+    FULL_TEXT = "full_text"
     COMPOSITE = "composite"
     PARTIAL = "partial"
     SPATIAL = "spatial"
     BITMAP = "bitmap"
 
+    @classmethod
+    def _missing_(cls, value):
+        return {"btree": cls.B_TREE, "fulltext": cls.FULL_TEXT}.get(value)
+
+
 class IndexStatus(Enum):
-    """Index status."""
     BUILDING = "building"
     READY = "ready"
     MAINTENANCE = "maintenance"
     DROPPED = "dropped"
     ERROR = "error"
 
+
+def _identifier(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value):
+        raise IndexError("Index, table and column names must be simple SQL identifiers")
+    # SQLite can reinterpret unknown double-quoted identifiers as string
+    # literals. Bracket quoting keeps missing column names an error.
+    return "[" + value + "]"
+
+
+@contextmanager
+def _lifecycle_operation(backend):
+    if not isinstance(backend, SQLiteBackend):
+        yield
+        return
+    with backend._lock:
+        connection = backend._require_connection()
+        if connection.in_transaction:
+            raise IndexError("Index lifecycle operations require no active transaction")
+        yield
+
+
+@dataclass(frozen=True)
+class IndexConfig:
+    name: str
+    table: str
+    columns: list[str] | tuple[str, ...]
+    index_type: IndexType = IndexType.B_TREE
+    unique: bool = False
+    partial_condition: str | None = None
+
+    def __post_init__(self):
+        _identifier(self.name)
+        _identifier(self.table)
+        if not self.columns or isinstance(self.columns, str):
+            raise IndexError("At least one index column is required")
+        for column in self.columns:
+            _identifier(column)
+        if len(set(self.columns)) != len(self.columns):
+            raise IndexError("Duplicate index columns")
+        object.__setattr__(self, "columns", tuple(self.columns))
+        try:
+            object.__setattr__(self, "index_type", IndexType(self.index_type))
+        except ValueError as exc:
+            raise IndexError("Invalid index type") from exc
+        if self.partial_condition is not None and not isinstance(
+            self.partial_condition, str
+        ):
+            raise IndexError("A partial condition must be a SQL expression")
+        if self.index_type == IndexType.PARTIAL and not self.partial_condition:
+            raise IndexError("A partial index requires a condition")
+
+    @property
+    def table_name(self):
+        return self.table
+
+
 @dataclass
 class IndexDefinition:
-    """Index definition."""
+    """Legacy definition accepted by create_index; SQL predicates are trusted SQL."""
+
     name: str
     table_name: str
-    columns: List[str]
+    columns: list[str]
     index_type: IndexType
     unique: bool = False
-    partial_condition: Optional[str] = None
-    include_columns: List[str] = field(default_factory=list)
-    options: Dict[str, Any] = field(default_factory=dict)
+    partial_condition: str | None = None
+    include_columns: list[str] = field(default_factory=list)
+    options: dict = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
 
-@dataclass
-class IndexStats:
-    """Index statistics."""
-    name: str
-    table_name: str
-    size_bytes: int
-    row_count: int
-    distinct_values: int
-    selectivity: float
-    last_used: Optional[float] = None
-    usage_count: int = 0
-    maintenance_count: int = 0
+    def to_config(self):
+        if self.include_columns or self.options:
+            raise IndexError(
+                "Included columns and backend-specific options are unsupported"
+            )
+        return IndexConfig(
+            self.name,
+            self.table_name,
+            self.columns,
+            self.index_type,
+            self.unique,
+            self.partial_condition,
+        )
+
 
 @dataclass
-class IndexConfig:
-    """Index configuration."""
+class IndexManagerConfig:
     auto_maintenance: bool = True
-    maintenance_interval: int = 3600  # seconds
-    rebuild_threshold: float = 0.1  # 10% fragmentation
-    stats_update_interval: int = 1800  # seconds
+    maintenance_interval: float = 3600
+    rebuild_threshold: float = 0.1
+    stats_update_interval: float = 1800
     max_indexes_per_table: int = 10
     enable_partial_indexes: bool = True
     enable_composite_indexes: bool = True
 
-class IndexManager:
-    """Main index manager."""
-    
-    def __init__(self, config: IndexConfig):
-        """Initialize index manager."""
+    def __post_init__(self):
+        if any(
+            not math.isfinite(value) or value <= 0
+            for value in (self.maintenance_interval, self.stats_update_interval)
+        ):
+            raise ValueError("Index maintenance intervals must be finite and positive")
+        if (
+            type(self.max_indexes_per_table) is not int
+            or self.max_indexes_per_table <= 0
+        ):
+            raise ValueError("Index count limit must be a positive integer")
+
+
+@dataclass
+class IndexStats:
+    name: str
+    table_name: str
+    size_bytes: int | None = None
+    row_count: int = 0
+    distinct_values: int = 0
+    selectivity: float = 0.0
+    last_used: float | None = None
+    usage_count: int = 0
+    maintenance_count: int = 0
+
+    @property
+    def table(self):
+        return self.table_name
+
+
+class Index(ABC):
+    def __init__(self, config):
         self.config = config
-        self.indexes: Dict[str, IndexDefinition] = {}
-        self.index_stats: Dict[str, IndexStats] = {}
+        self.name = config.name
+        self.stats = IndexStats(config.name, config.table)
+        self.status = IndexStatus.READY
+        self.backend = None
+        self._lock = threading.RLock()
+
+    @abstractmethod
+    def create(self, backend): ...
+
+    @abstractmethod
+    def drop(self, backend): ...
+
+    @abstractmethod
+    def rebuild(self, backend): ...
+
+    @abstractmethod
+    def analyze(self, backend): ...
+
+    @abstractmethod
+    def is_used_by_query(self, query): ...
+
+    @abstractmethod
+    def search(self, value): ...
+
+    @abstractmethod
+    def insert(self, key, value): ...
+
+    @abstractmethod
+    def delete(self, key): ...
+
+    @abstractmethod
+    def update(self, old_key, new_key, value): ...
+
+
+class _LookupIndex(Index):
+    ordered = False
+
+    def __init__(self, config):
+        super().__init__(config)
+        if config.index_type not in {
+            IndexType.B_TREE,
+            IndexType.HASH,
+            IndexType.COMPOSITE,
+            IndexType.PARTIAL,
+        }:
+            raise IndexError("Unsupported lookup index type")
+        self._postings = {}
+        self._sorted_keys = []
+
+    def _execute(self, backend, sql, params=None):
+        try:
+            return backend.execute_query(sql, params)
+        except DatabaseError as exc:
+            raise IndexError(f"Index {self.name}: {exc}") from exc
+
+    def _create_sql(self):
+        columns = ", ".join(_identifier(column) for column in self.config.columns)
+        sql = f"CREATE {'UNIQUE ' if self.config.unique else ''}INDEX main.{_identifier(self.name)} ON {_identifier(self.config.table)} ({columns})"
+        if self.config.partial_condition:
+            sql += " WHERE " + self.config.partial_condition
+        return sql
+
+    def create(self, backend=None):
+        backend = backend if backend is not None else self.backend
+        with self._lock, _lifecycle_operation(backend):
+            if backend is not None:
+                columns = self._execute(
+                    backend, f"PRAGMA main.table_info({_identifier(self.config.table)})"
+                ).rows
+                available = {column["name"].casefold() for column in columns}
+                if not columns or any(
+                    column.casefold() not in available for column in self.config.columns
+                ):
+                    raise IndexError("Index table or columns do not exist")
+                self._execute(backend, self._create_sql())
+                self.backend = backend
+            elif self.config.partial_condition:
+                raise IndexError("Partial predicates require a SQL backend")
+            self.status = IndexStatus.READY
+
+    def drop(self, backend=None):
+        backend = backend if backend is not None else self.backend
+        with self._lock, _lifecycle_operation(backend):
+            if backend is not None:
+                self._execute(backend, f"DROP INDEX main.{_identifier(self.name)}")
+            self._postings.clear()
+            self._sorted_keys.clear()
+            self.status = IndexStatus.DROPPED
+
+    def rebuild(self, backend=None):
+        backend = backend if backend is not None else self.backend
+        with self._lock, _lifecycle_operation(backend):
+            if self.status == IndexStatus.DROPPED:
+                raise IndexError("Index has been dropped")
+            if backend is not None:
+                self._execute(backend, f"REINDEX main.{_identifier(self.name)}")
+            elif self.ordered:
+                self._sorted_keys = sorted(self._postings)
+            self.stats.maintenance_count += 1
+
+    def _local_write(self):
+        if self.backend is not None:
+            raise IndexError(
+                "SQLite maintains this index; write rows through the database backend"
+            )
+        if self.status == IndexStatus.DROPPED:
+            raise IndexError("Index has been dropped")
+
+    def _validate_key(self, key):
+        try:
+            hash(key)
+            if self.ordered:
+                bisect_left(self._sorted_keys, key)
+        except (TypeError, ValueError) as exc:
+            raise IndexError(
+                "Index keys must be hashable and consistently ordered"
+            ) from exc
+
+    def insert(self, key, value):
+        with self._lock:
+            self._local_write()
+            self._validate_key(key)
+            if self.config.unique and key in self._postings:
+                raise IndexError("Unique index already contains this key")
+            if key not in self._postings:
+                if self.ordered:
+                    insort(self._sorted_keys, key)
+                self._postings[key] = []
+            self._postings[key].append(value)
+
+    def delete(self, key):
+        with self._lock:
+            self._local_write()
+            if key not in self._postings:
+                return False
+            del self._postings[key]
+            if self.ordered:
+                self._sorted_keys.remove(key)
+            return True
+
+    def update(self, old_key, new_key, value):
+        with self._lock:
+            self._local_write()
+            self._validate_key(new_key)
+            if old_key not in self._postings or value not in self._postings[old_key]:
+                raise IndexNotFoundError("Posting to update does not exist")
+            if new_key == old_key:
+                return
+            if self.config.unique and new_key in self._postings:
+                raise IndexError("Unique index already contains the destination key")
+            self.insert(new_key, value)
+            self._postings[old_key].remove(value)
+            if not self._postings[old_key]:
+                self.delete(old_key)
+
+    def search(self, value):
+        with self._lock:
+            if self.status == IndexStatus.DROPPED:
+                raise IndexError("Index has been dropped")
+            if self.backend is None:
+                result = list(self._postings.get(value, ()))
+            else:
+                values = (
+                    (value,)
+                    if len(self.config.columns) == 1
+                    else tuple(value)
+                    if isinstance(value, (tuple, list))
+                    else ()
+                )
+                if len(values) != len(self.config.columns):
+                    raise IndexError("Lookup key does not match index columns")
+                where = " AND ".join(
+                    f"{_identifier(column)} IS ?" for column in self.config.columns
+                )
+                if self.config.partial_condition:
+                    where += " AND (" + self.config.partial_condition + ")"
+                result = self._execute(
+                    self.backend,
+                    f"SELECT * FROM main.{_identifier(self.config.table)} WHERE {where}",
+                    values,
+                ).rows
+            self.stats.usage_count += 1
+            self.stats.last_used = time.time()
+            return result
+
+    def analyze(self, backend=None):
+        with self._lock:
+            if self.status == IndexStatus.DROPPED:
+                raise IndexError("Index has been dropped")
+            backend = backend if backend is not None else self.backend
+            if backend is None:
+                rows = sum(len(values) for values in self._postings.values())
+                distinct = len(self._postings)
+                size = sys.getsizeof(self._postings) + sum(
+                    sys.getsizeof(key) + sys.getsizeof(values)
+                    for key, values in self._postings.items()
+                )
+            else:
+                self._execute(backend, f"ANALYZE main.{_identifier(self.name)}")
+                table = "main." + _identifier(self.config.table)
+                condition = (
+                    " WHERE " + self.config.partial_condition
+                    if self.config.partial_condition
+                    else ""
+                )
+                columns = ", ".join(
+                    _identifier(column) for column in self.config.columns
+                )
+                counts = self._execute(
+                    backend,
+                    f"SELECT (SELECT COUNT(*) FROM {table}{condition}) AS row_count, "
+                    f"(SELECT COUNT(*) FROM (SELECT DISTINCT {columns} FROM {table}{condition})) AS distinct_values",
+                ).rows[0]
+                rows, distinct = counts["row_count"], counts["distinct_values"]
+                size = None
+                if isinstance(backend, SQLiteBackend):
+                    try:
+                        size = backend.execute_query(
+                            "SELECT SUM(pgsize) AS n FROM dbstat WHERE name = ?",
+                            (self.name,),
+                        ).rows[0]["n"]
+                    except DatabaseError:
+                        pass  # Some SQLite builds omit the dbstat virtual table.
+            self.stats.row_count = rows
+            self.stats.distinct_values = distinct
+            self.stats.selectivity = distinct / rows if rows else 0.0
+            self.stats.size_bytes = size
+            return replace(self.stats)
+
+    def is_used_by_query(self, query, params=None):
+        if self.backend is None:
+            return False
+        rows = self._execute(self.backend, "EXPLAIN QUERY PLAN " + query, params).rows
+        return any(
+            re.search(
+                r"\bINDEX " + re.escape(self.name) + r"(?:\s|$)", row.get("detail", "")
+            )
+            for row in rows
+        )
+
+
+class BTreeIndex(_LookupIndex):
+    """Sorted in-memory postings, or a native SQLite B-tree when attached."""
+
+    ordered = True
+
+    def __init__(self, config):
+        super().__init__(config)
+        self._tree = self._postings
+
+    def search_range(self, lower, upper):
+        with self._lock:
+            if self.status == IndexStatus.DROPPED:
+                raise IndexError("Index has been dropped")
+            if self.backend is not None:
+                raise IndexError("Use SQL range predicates for a persistent index")
+            start = bisect_left(self._sorted_keys, lower)
+            stop = bisect_right(self._sorted_keys, upper)
+            return [
+                value
+                for key in self._sorted_keys[start:stop]
+                for value in self._postings[key]
+            ]
+
+
+class HashIndex(_LookupIndex):
+    """Hash-based local equality lookups; SQLite uses its native B-tree storage."""
+
+    def __init__(self, config):
+        super().__init__(config)
+        self._hash_table = self._postings
+
+
+class IndexManager:
+    def __init__(self, backend=None, config=None):
+        if isinstance(backend, IndexManagerConfig):
+            if config is not None:
+                raise ValueError("Index manager configuration supplied twice")
+            backend, config = None, backend
+        self.backend = backend
+        self.config = config or IndexManagerConfig()
+        self._indexes = {}
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
         self.maintenance_thread = None
         self.stats_thread = None
         self.running = False
-        
-        logger.info("Initialized index manager")
-    
-    def start(self) -> None:
-        """Start index manager."""
-        self.running = True
-        
-        if self.config.auto_maintenance:
-            self.maintenance_thread = threading.Thread(target=self._maintenance_loop, daemon=True)
-            self.maintenance_thread.start()
-        
-        self.stats_thread = threading.Thread(target=self._stats_update_loop, daemon=True)
-        self.stats_thread.start()
-        
-        logger.info("Index manager started")
-    
-    def stop(self) -> None:
-        """Stop index manager."""
-        self.running = False
-        
-        if self.maintenance_thread:
-            self.maintenance_thread.join(timeout=5)
-        
-        if self.stats_thread:
-            self.stats_thread.join(timeout=5)
-        
-        logger.info("Index manager stopped")
-    
-    def create_index(self, definition: IndexDefinition) -> bool:
-        """Create a new index."""
-        try:
-            # Validate index definition
-            if not self._validate_index_definition(definition):
-                return False
-            
-            # Check if index already exists
-            if definition.name in self.indexes:
-                logger.warning(f"Index {definition.name} already exists")
-                return False
-            
-            # Create the index
-            success = self._create_index_implementation(definition)
-            
-            if success:
-                self.indexes[definition.name] = definition
-                self.index_stats[definition.name] = IndexStats(
-                    name=definition.name,
-                    table_name=definition.table_name,
-                    size_bytes=0,
-                    row_count=0,
-                    distinct_values=0,
-                    selectivity=0.0
+
+    @property
+    def indexes(self):
+        with self._lock:
+            return {name: index.config for name, index in self._indexes.items()}
+
+    @property
+    def index_stats(self):
+        return self.get_index_stats()
+
+    def create_index(self, config):
+        if isinstance(config, IndexDefinition):
+            config = config.to_config()
+        if not isinstance(config, IndexConfig):
+            raise IndexError("Expected an IndexConfig or IndexDefinition")
+        with self._lock:
+            if config.name in self._indexes:
+                raise IndexError(f"Index {config.name} already exists")
+            if (
+                len(self.get_table_indexes(config.table))
+                >= self.config.max_indexes_per_table
+            ):
+                raise IndexError("Table index limit reached")
+            if (
+                bool(config.partial_condition)
+                and not self.config.enable_partial_indexes
+            ):
+                raise IndexError("Partial indexes are disabled")
+            if (
+                config.index_type == IndexType.COMPOSITE or len(config.columns) > 1
+            ) and not self.config.enable_composite_indexes:
+                raise IndexError("Composite indexes are disabled")
+            if config.index_type not in {
+                IndexType.B_TREE,
+                IndexType.HASH,
+                IndexType.COMPOSITE,
+                IndexType.PARTIAL,
+            }:
+                raise IndexError(
+                    f"Unsupported persistent index type: {config.index_type.value}"
                 )
-                
-                logger.info(f"Created index {definition.name} on {definition.table_name}")
-                return True
-            else:
-                logger.error(f"Failed to create index {definition.name}")
-                return False
-                
-        except Exception as e:
-            logger.error(f"Error creating index {definition.name}: {e}")
-            return False
-    
-    def drop_index(self, index_name: str) -> bool:
-        """Drop an index."""
-        try:
-            if index_name not in self.indexes:
-                logger.warning(f"Index {index_name} does not exist")
-                return False
-            
-            definition = self.indexes[index_name]
-            
-            # Drop the index
-            success = self._drop_index_implementation(definition)
-            
-            if success:
-                del self.indexes[index_name]
-                if index_name in self.index_stats:
-                    del self.index_stats[index_name]
-                
-                logger.info(f"Dropped index {index_name}")
-                return True
-            else:
-                logger.error(f"Failed to drop index {index_name}")
-                return False
-                
-        except Exception as e:
-            logger.error(f"Error dropping index {index_name}: {e}")
-            return False
-    
-    def rebuild_index(self, index_name: str) -> bool:
-        """Rebuild an index."""
-        try:
-            if index_name not in self.indexes:
-                logger.warning(f"Index {index_name} does not exist")
-                return False
-            
-            definition = self.indexes[index_name]
-            
-            logger.info(f"Rebuilding index {index_name}")
-            
-            # Rebuild the index
-            success = self._rebuild_index_implementation(definition)
-            
-            if success:
-                # Update stats
-                if index_name in self.index_stats:
-                    self.index_stats[index_name].maintenance_count += 1
-                
-                logger.info(f"Successfully rebuilt index {index_name}")
-                return True
-            else:
-                logger.error(f"Failed to rebuild index {index_name}")
-                return False
-                
-        except Exception as e:
-            logger.error(f"Error rebuilding index {index_name}: {e}")
-            return False
-    
-    def analyze_index(self, index_name: str) -> Optional[IndexStats]:
-        """Analyze index statistics."""
-        try:
-            if index_name not in self.indexes:
-                logger.warning(f"Index {index_name} does not exist")
-                return None
-            
-            definition = self.indexes[index_name]
-            
-            # Analyze the index
-            stats = self._analyze_index_implementation(definition)
-            
-            if stats:
-                self.index_stats[index_name] = stats
-                logger.info(f"Analyzed index {index_name}")
-                return stats
-            else:
-                logger.error(f"Failed to analyze index {index_name}")
-                return None
-                
-        except Exception as e:
-            logger.error(f"Error analyzing index {index_name}: {e}")
-            return None
-    
-    def get_index_recommendations(self, table_name: str, query_patterns: List[str]) -> List[IndexDefinition]:
-        """Get index recommendations based on query patterns."""
-        try:
-            recommendations = []
-            
-            # Analyze query patterns
-            column_usage = self._analyze_query_patterns(query_patterns)
-            
-            # Generate recommendations
-            for columns, usage_count in column_usage.items():
-                if usage_count > 5:  # Threshold for recommendation
-                    # Check if index already exists
-                    existing_index = self._find_existing_index(table_name, columns)
-                    
-                    if not existing_index:
-                        recommendation = IndexDefinition(
-                            name=f"idx_{table_name}_{'_'.join(columns)}",
-                            table_name=table_name,
-                            columns=columns,
-                            index_type=IndexType.B_TREE,
-                            unique=False
-                        )
-                        recommendations.append(recommendation)
-            
-            logger.info(f"Generated {len(recommendations)} index recommendations for {table_name}")
-            return recommendations
-            
-        except Exception as e:
-            logger.error(f"Error generating index recommendations: {e}")
-            return []
-    
-    def optimize_indexes(self) -> Dict[str, Any]:
-        """Optimize all indexes."""
-        try:
-            optimization_results = {
-                "rebuilt": [],
-                "analyzed": [],
-                "dropped": [],
-                "errors": []
-            }
-            
-            for index_name in list(self.indexes.keys()):
-                try:
-                    # Analyze index
-                    stats = self.analyze_index(index_name)
-                    
-                    if stats:
-                        optimization_results["analyzed"].append(index_name)
-                        
-                        # Check if rebuild is needed
-                        if stats.selectivity < 0.1:  # Low selectivity
-                            if self.rebuild_index(index_name):
-                                optimization_results["rebuilt"].append(index_name)
-                            else:
-                                optimization_results["errors"].append(f"Failed to rebuild {index_name}")
-                        
-                        # Check if index should be dropped
-                        if stats.usage_count == 0 and stats.last_used and (time.time() - stats.last_used) > 86400:  # 24 hours
-                            if self.drop_index(index_name):
-                                optimization_results["dropped"].append(index_name)
-                            else:
-                                optimization_results["errors"].append(f"Failed to drop {index_name}")
-                
-                except Exception as e:
-                    optimization_results["errors"].append(f"Error optimizing {index_name}: {e}")
-            
-            logger.info(f"Index optimization completed: {optimization_results}")
-            return optimization_results
-            
-        except Exception as e:
-            logger.error(f"Error during index optimization: {e}")
-            return {"errors": [str(e)]}
-    
-    def _validate_index_definition(self, definition: IndexDefinition) -> bool:
-        """Validate index definition."""
-        try:
-            # Check name
-            if not definition.name or len(definition.name) > 64:
-                logger.error("Invalid index name")
-                return False
-            
-            # Check table name
-            if not definition.table_name:
-                logger.error("Table name is required")
-                return False
-            
-            # Check columns
-            if not definition.columns or len(definition.columns) == 0:
-                logger.error("At least one column is required")
-                return False
-            
-            # Check index type
-            if definition.index_type not in IndexType:
-                logger.error("Invalid index type")
-                return False
-            
-            # Check partial index condition
-            if definition.index_type == IndexType.PARTIAL and not definition.partial_condition:
-                logger.error("Partial condition required for partial index")
-                return False
-            
-            return True
-            
-        except Exception as e:
-            logger.error(f"Error validating index definition: {e}")
-            return False
-    
-    def _create_index_implementation(self, definition: IndexDefinition) -> bool:
-        """Create index implementation."""
-        try:
-            # Generate SQL for index creation
-            sql = self._generate_create_index_sql(definition)
-            
-            # Execute SQL (simplified - in real implementation would use actual database)
-            logger.info(f"Executing SQL: {sql}")
-            
-            # Simulate index creation
-            time.sleep(0.1)  # Simulate work
-            
-            return True
-            
-        except Exception as e:
-            logger.error(f"Error creating index implementation: {e}")
-            return False
-    
-    def _drop_index_implementation(self, definition: IndexDefinition) -> bool:
-        """Drop index implementation."""
-        try:
-            # Generate SQL for index dropping
-            sql = f"DROP INDEX IF EXISTS {definition.name}"
-            
-            # Execute SQL (simplified)
-            logger.info(f"Executing SQL: {sql}")
-            
-            # Simulate index dropping
-            time.sleep(0.05)  # Simulate work
-            
-            return True
-            
-        except Exception as e:
-            logger.error(f"Error dropping index implementation: {e}")
-            return False
-    
-    def _rebuild_index_implementation(self, definition: IndexDefinition) -> bool:
-        """Rebuild index implementation."""
-        try:
-            # Generate SQL for index rebuild
-            sql = f"REBUILD INDEX {definition.name}"
-            
-            # Execute SQL (simplified)
-            logger.info(f"Executing SQL: {sql}")
-            
-            # Simulate index rebuild
-            time.sleep(0.2)  # Simulate work
-            
-            return True
-            
-        except Exception as e:
-            logger.error(f"Error rebuilding index implementation: {e}")
-            return False
-    
-    def _analyze_index_implementation(self, definition: IndexDefinition) -> Optional[IndexStats]:
-        """Analyze index implementation."""
-        try:
-            # Simulate index analysis
-            import random
-            
-            stats = IndexStats(
-                name=definition.name,
-                table_name=definition.table_name,
-                size_bytes=random.randint(1024, 1024*1024),  # 1KB to 1MB
-                row_count=random.randint(100, 10000),
-                distinct_values=random.randint(10, 1000),
-                selectivity=random.uniform(0.1, 1.0),
-                last_used=time.time() - random.randint(0, 3600),
-                usage_count=random.randint(0, 100),
-                maintenance_count=random.randint(0, 10)
+            index = (
+                HashIndex(config)
+                if config.index_type == IndexType.HASH
+                else BTreeIndex(config)
             )
-            
-            return stats
-            
-        except Exception as e:
-            logger.error(f"Error analyzing index implementation: {e}")
-            return None
-    
-    def _generate_create_index_sql(self, definition: IndexDefinition) -> str:
-        """Generate CREATE INDEX SQL."""
-        try:
-            sql_parts = ["CREATE"]
-            
-            if definition.unique:
-                sql_parts.append("UNIQUE")
-            
-            sql_parts.append("INDEX")
-            sql_parts.append(definition.name)
-            sql_parts.append("ON")
-            sql_parts.append(definition.table_name)
-            
-            # Add columns
-            columns_str = "(" + ", ".join(definition.columns) + ")"
-            sql_parts.append(columns_str)
-            
-            # Add partial condition
-            if definition.partial_condition:
-                sql_parts.append(f"WHERE {definition.partial_condition}")
-            
-            return " ".join(sql_parts)
-            
-        except Exception as e:
-            logger.error(f"Error generating CREATE INDEX SQL: {e}")
-            return ""
-    
-    def _analyze_query_patterns(self, query_patterns: List[str]) -> Dict[Tuple[str, ...], int]:
-        """Analyze query patterns for column usage."""
-        column_usage = defaultdict(int)
-        
-        for pattern in query_patterns:
-            # Simple pattern analysis (in real implementation would be more sophisticated)
-            if "WHERE" in pattern.upper():
-                # Extract column names from WHERE clauses
-                # This is simplified - real implementation would parse SQL properly
-                words = pattern.split()
-                for i, word in enumerate(words):
-                    if word.upper() == "WHERE" and i + 1 < len(words):
-                        column = words[i + 1].strip("(),")
-                        if column.isalpha():
-                            column_usage[(column,)] += 1
-        
-        return dict(column_usage)
-    
-    def _find_existing_index(self, table_name: str, columns: Tuple[str, ...]) -> Optional[IndexDefinition]:
-        """Find existing index for table and columns."""
-        for definition in self.indexes.values():
-            if (definition.table_name == table_name and 
-                tuple(definition.columns) == columns):
-                return definition
-        return None
-    
-    def _maintenance_loop(self) -> None:
-        """Maintenance loop for automatic index maintenance."""
-        while self.running:
+            index.create(self.backend)
+            self._indexes[config.name] = index
+            return index
+
+    def get_index(self, name):
+        with self._lock:
             try:
-                time.sleep(self.config.maintenance_interval)
-                
-                if self.running:
-                    logger.info("Running automatic index maintenance")
-                    self.optimize_indexes()
-                    
-            except Exception as e:
-                logger.error(f"Error in maintenance loop: {e}")
-    
-    def _stats_update_loop(self) -> None:
-        """Stats update loop for index statistics."""
-        while self.running:
-            try:
-                time.sleep(self.config.stats_update_interval)
-                
-                if self.running:
-                    logger.info("Updating index statistics")
-                    for index_name in self.indexes.keys():
-                        self.analyze_index(index_name)
-                    
-            except Exception as e:
-                logger.error(f"Error in stats update loop: {e}")
+                return self._indexes[name]
+            except KeyError as exc:
+                raise IndexNotFoundError(f"Index {name} does not exist") from exc
+
+    def load_index(self, config):
+        """Attach an existing plain SQLite index after checking its definition."""
+        if not isinstance(self.backend, SQLiteBackend) or config.partial_condition:
+            raise IndexError("Loading requires a plain SQLite index")
+        with self._lock, _lifecycle_operation(self.backend):
+            if config.name in self._indexes:
+                if self._indexes[config.name].config != config:
+                    raise IndexError("Managed index definition differs")
+                return self._indexes[config.name]
+            if (
+                len(self.get_table_indexes(config.table))
+                >= self.config.max_indexes_per_table
+            ):
+                raise IndexError("Table index limit reached")
+            if len(config.columns) > 1 and not self.config.enable_composite_indexes:
+                raise IndexError("Composite indexes are disabled")
+            definitions = self.backend.execute_query(
+                "SELECT tbl_name FROM main.sqlite_schema WHERE type = 'index' AND name = ?",
+                (config.name,),
+            ).rows
+            if not definitions:
+                raise IndexNotFoundError(
+                    f"Index {config.name} does not exist in SQLite"
+                )
+            columns = self.backend.execute_query(
+                f"PRAGMA main.index_info({_identifier(config.name)})"
+            ).rows
+            metadata = self.backend.execute_query(
+                f"PRAGMA main.index_list({_identifier(config.table)})"
+            ).rows
+            details = next(
+                (row for row in metadata if row["name"] == config.name), None
+            )
+            if (
+                definitions[0]["tbl_name"] != config.table
+                or tuple(row["name"] for row in columns) != config.columns
+                or details is None
+                or bool(details["unique"]) != bool(config.unique)
+                or details["partial"]
+            ):
+                raise IndexError("Existing SQLite index definition differs")
+            if config.index_type not in {
+                IndexType.B_TREE,
+                IndexType.HASH,
+                IndexType.COMPOSITE,
+            }:
+                raise IndexError("Unsupported loaded index type")
+            index = (
+                HashIndex(config)
+                if config.index_type == IndexType.HASH
+                else BTreeIndex(config)
+            )
+            index.backend = self.backend
+            self._indexes[config.name] = index
+            return index
+
+    def drop_index(self, name):
+        with self._lock:
+            index = self.get_index(name)
+            index.drop(self.backend)
+            del self._indexes[name]
+            return True
+
+    def rebuild_index(self, name):
+        with self._lock:
+            self.get_index(name).rebuild(self.backend)
+            return True
+
+    def analyze_index(self, name):
+        with self._lock:
+            return self.get_index(name).analyze(self.backend)
+
+    def list_indexes(self):
+        with self._lock:
+            return list(self._indexes)
+
+    def get_table_indexes(self, table):
+        with self._lock:
+            return [
+                index for index in self._indexes.values() if index.config.table == table
+            ]
+
+    def get_index_stats(self):
+        with self._lock:
+            return {name: replace(index.stats) for name, index in self._indexes.items()}
+
+    def optimize_indexes(self):
+        result = {"rebuilt": [], "analyzed": [], "dropped": [], "errors": []}
+        with self._lock:
+            for name in self._indexes:
+                try:
+                    self.analyze_index(name)
+                    result["analyzed"].append(name)
+                except IndexError as exc:
+                    result["errors"].append(str(exc))
+        # Selectivity and unobserved usage do not justify destructive index drops.
+        return result
+
+    def create_default_indexes(self):
+        if not isinstance(self.backend, SQLiteBackend):
+            raise IndexError("Default schema indexes require SQLiteBackend")
+        definitions = [
+            ("idx_blocks_height", "blocks", "height"),
+            ("idx_blocks_timestamp", "blocks", "timestamp"),
+            ("idx_transactions_block_hash", "transactions", "block_hash"),
+            ("idx_transactions_type", "transactions", "transaction_type"),
+            ("idx_utxos_recipient", "utxos", "recipient_address"),
+            ("idx_utxos_spent", "utxos", "is_spent"),
+            ("idx_contracts_creator", "smart_contracts", "creator"),
+            ("idx_contracts_active", "smart_contracts", "is_active"),
+        ]
+        with self._lock:
+            for name, table, column in definitions:
+                if name not in self._indexes:
+                    config = IndexConfig(name, table, [column])
+                    try:
+                        self.load_index(config)
+                    except IndexNotFoundError:
+                        self.create_index(config)
+
+    def start(self):
+        with self._lock:
+            if self.running:
+                return
+            self.running = True
+            self._stop_event.clear()
+            if not self.config.auto_maintenance:
+                return
+            ref, event = weakref.ref(self), self._stop_event
+            interval = min(
+                self.config.maintenance_interval, self.config.stats_update_interval
+            )
+
+            def maintain():
+                while not event.wait(interval):
+                    manager = ref()
+                    if manager is None:
+                        break
+                    manager.optimize_indexes()
+                    del manager
+
+            self.maintenance_thread = threading.Thread(target=maintain, daemon=True)
+            self.maintenance_thread.start()
+
+    def stop(self):
+        self.running = False
+        self._stop_event.set()
+        thread = self.maintenance_thread
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout=2)
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *_):
+        self.stop()
+
+    def get_index_recommendations(self, table_name, query_patterns):
+        """Conservative single-column suggestions, never executed automatically."""
+        _identifier(table_name)
+        counts = defaultdict(int)
+        for query in query_patterns:
+            match = re.search(
+                r"\bWHERE\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|<|>)", query, re.I
+            )
+            if match:
+                counts[match[1]] += 1
+        existing = {
+            tuple(index.config.columns) for index in self.get_table_indexes(table_name)
+        }
+        return [
+            IndexDefinition(
+                f"idx_{table_name}_{column}", table_name, [column], IndexType.B_TREE
+            )
+            for column, count in counts.items()
+            if count > 5 and (column,) not in existing
+        ]
+
 
 class FullTextIndexManager:
-    """Full-text search index manager."""
-    
-    def __init__(self, index_manager: IndexManager):
-        """Initialize full-text index manager."""
+    """Explicit local inverted index with AND semantics and consistent tokenization."""
+
+    def __init__(self, index_manager):
         self.index_manager = index_manager
-        self.fulltext_indexes: Dict[str, Dict[str, List[str]]] = {}
-        logger.info("Initialized full-text index manager")
-    
-    def create_fulltext_index(self, table_name: str, column_name: str, content: List[str]) -> bool:
-        """Create full-text search index."""
-        try:
-            if table_name not in self.fulltext_indexes:
-                self.fulltext_indexes[table_name] = {}
-            
-            # Create inverted index
-            inverted_index = self._build_inverted_index(content)
-            self.fulltext_indexes[table_name][column_name] = inverted_index
-            
-            logger.info(f"Created full-text index for {table_name}.{column_name}")
-            return True
-            
-        except Exception as e:
-            logger.error(f"Error creating full-text index: {e}")
-            return False
-    
-    def search(self, table_name: str, column_name: str, query: str) -> List[int]:
-        """Search full-text index."""
-        try:
-            if (table_name not in self.fulltext_indexes or 
-                column_name not in self.fulltext_indexes[table_name]):
-                return []
-            
-            inverted_index = self.fulltext_indexes[table_name][column_name]
-            
-            # Parse query
-            terms = query.lower().split()
-            
-            # Find matching documents
-            matching_docs = set()
-            for term in terms:
-                if term in inverted_index:
-                    if not matching_docs:
-                        matching_docs = set(inverted_index[term])
-                    else:
-                        matching_docs &= set(inverted_index[term])
-            
-            return list(matching_docs)
-            
-        except Exception as e:
-            logger.error(f"Error searching full-text index: {e}")
+        self.fulltext_indexes = {}
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def _tokens(text):
+        return re.findall(r"[^\W_]+", text.casefold())
+
+    def create_fulltext_index(self, table_name, column_name, content):
+        inverted = defaultdict(set)
+        for document, text in enumerate(content):
+            for word in self._tokens(text):
+                inverted[word].add(document)
+        with self._lock:
+            self.fulltext_indexes.setdefault(table_name, {})[column_name] = dict(
+                inverted
+            )
+        return True
+
+    def search(self, table_name, column_name, query):
+        terms = self._tokens(query)
+        if not terms:
             return []
-    
-    def _build_inverted_index(self, content: List[str]) -> Dict[str, List[int]]:
-        """Build inverted index from content."""
-        inverted_index = defaultdict(list)
-        
-        for doc_id, text in enumerate(content):
-            # Simple tokenization
-            words = text.lower().split()
-            for word in words:
-                # Remove punctuation
-                word = ''.join(c for c in word if c.isalnum())
-                if word:
-                    inverted_index[word].append(doc_id)
-        
-        return dict(inverted_index)
+        with self._lock:
+            inverted = self.fulltext_indexes.get(table_name, {}).get(column_name, {})
+            return sorted(
+                set.intersection(*(set(inverted.get(term, ())) for term in terms))
+            )
+
 
 class CompositeIndexManager:
-    """Composite index manager."""
-    
-    def __init__(self, index_manager: IndexManager):
-        """Initialize composite index manager."""
+    def __init__(self, index_manager):
         self.index_manager = index_manager
-        logger.info("Initialized composite index manager")
-    
-    def create_composite_index(self, table_name: str, columns: List[str], 
-                              column_order: Optional[List[str]] = None) -> bool:
-        """Create composite index."""
-        try:
-            if not column_order:
-                column_order = columns
-            
-            definition = IndexDefinition(
-                name=f"composite_{table_name}_{'_'.join(columns)}",
-                table_name=table_name,
-                columns=column_order,
-                index_type=IndexType.COMPOSITE
+
+    def create_composite_index(self, table_name, columns, column_order=None):
+        order = columns if column_order is None else column_order
+        if len(order) != len(columns) or set(order) != set(columns):
+            raise IndexError(
+                "Column order must be a permutation of the indexed columns"
             )
-            
-            return self.index_manager.create_index(definition)
-            
-        except Exception as e:
-            logger.error(f"Error creating composite index: {e}")
-            return False
-    
-    def optimize_composite_index(self, table_name: str, query_patterns: List[str]) -> List[IndexDefinition]:
-        """Optimize composite index based on query patterns."""
-        try:
-            recommendations = []
-            
-            # Analyze column combinations
-            column_combinations = self._analyze_column_combinations(query_patterns)
-            
-            for combination, usage_count in column_combinations.items():
-                if usage_count > 3:  # Threshold for composite index
-                    definition = IndexDefinition(
-                        name=f"composite_{table_name}_{'_'.join(combination)}",
-                        table_name=table_name,
-                        columns=list(combination),
-                        index_type=IndexType.COMPOSITE
-                    )
-                    recommendations.append(definition)
-            
-            return recommendations
-            
-        except Exception as e:
-            logger.error(f"Error optimizing composite index: {e}")
-            return []
-    
-    def _analyze_column_combinations(self, query_patterns: List[str]) -> Dict[Tuple[str, ...], int]:
-        """Analyze column combinations in queries."""
-        combinations = defaultdict(int)
-        
-        for pattern in query_patterns:
-            # Extract multiple columns from WHERE clauses
-            # Simplified implementation
-            if "WHERE" in pattern.upper():
-                words = pattern.split()
-                columns = []
-                in_where = False
-                
-                for word in words:
-                    if word.upper() == "WHERE":
-                        in_where = True
-                        continue
-                    elif in_where and word.upper() in ["AND", "OR"]:
-                        continue
-                    elif in_where and word.isalpha():
-                        columns.append(word.strip("(),"))
-                
-                if len(columns) > 1:
-                    combinations[tuple(sorted(columns))] += 1
-        
-        return dict(combinations)
+        self.index_manager.create_index(
+            IndexConfig(
+                f"composite_{table_name}_{'_'.join(columns)}",
+                table_name,
+                order,
+                IndexType.COMPOSITE,
+            )
+        )
+        return True
+
+    def optimize_composite_index(self, table_name, query_patterns):
+        # Multi-column order needs actual query plans, not token-frequency guesses.
+        return []
+
 
 __all__ = [
+    "Index",
+    "IndexError",
+    "IndexNotFoundError",
+    "BTreeIndex",
+    "HashIndex",
+    "IndexConfig",
+    "IndexDefinition",
+    "IndexManagerConfig",
+    "IndexStats",
+    "IndexType",
+    "IndexStatus",
     "IndexManager",
     "FullTextIndexManager",
     "CompositeIndexManager",
-    "IndexDefinition",
-    "IndexStats",
-    "IndexConfig",
-    "IndexType",
-    "IndexStatus",
 ]

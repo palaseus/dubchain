@@ -31,7 +31,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Any
 
-from src.dubchain.sharding.enhanced_sharding import (
+from dubchain.sharding.enhanced_sharding import (
     LoadBalancingStrategy,
     ReshardingStrategy,
     ShardHealthStatus,
@@ -44,7 +44,7 @@ from src.dubchain.sharding.enhanced_sharding import (
     ShardHealthMonitor,
     EnhancedShardManager,
 )
-from src.dubchain.sharding.shard_types import (
+from dubchain.sharding.shard_types import (
     ShardId,
     ShardStatus,
     ShardType,

@@ -356,6 +356,7 @@ generated/
 auto_generated/
 
 # Build artifacts
+/dubchain-[0-9]*/
 build/
 dist/
 *.egg-info/
@@ -505,3 +506,18 @@ tramp
 .Trashes
 ehthumbs.db
 Thumbs.db
+
+# Local benchmark and test artifacts
+/test_baseline.json
+/test_benchmark_results/
+/test_profiling_artifacts/
+/core-results.xml
+/full-results.xml
+/cache-results.xml
+/storage-results.xml
+/unit-results.xml
+/performance-results.json
+
+# The cache package is source code, not a generated cache directory.
+!src/dubchain/cache/
+!src/dubchain/cache/*.py

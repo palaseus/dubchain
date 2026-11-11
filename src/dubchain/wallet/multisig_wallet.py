@@ -100,6 +100,7 @@ class MultisigSignature:
         return {
             "participant_id": self.participant_id,
             "signature": self.signature.to_hex(),
+            "message": self.signature.message.hex(),
             "timestamp": self.timestamp,
             "status": self.status.value,
             "metadata": self.metadata,
@@ -117,7 +118,7 @@ class MultisigSignature:
         s = int.from_bytes(signature_bytes[32:], "big")
         
         # Create signature with actual message hash
-        message_hash = SHA256Hasher.hash(message).value
+        message_hash = bytes.fromhex(data.get("message", ""))
         signature = Signature(r, s, message_hash)
 
         return cls(

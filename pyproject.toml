@@ -1,79 +1,75 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "dubchain"
-version = "0.2.0"
+version = "0.3.0"
 description = "Advanced blockchain research platform with smart contracts, cross-chain bridges, and sharding"
 authors = [{name = "DubChain Team", email = "dev@dubchain.io"}]
-license = {text = "MIT"}
+license = "MIT"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "Intended Audience :: Education",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: Office/Business :: Financial",
     "Topic :: Scientific/Engineering :: Information Analysis",
     "Topic :: Education",
 ]
 dependencies = [
-    "cryptography>=41.0.0",
-    "pydantic>=2.0.0",
-    "fastapi>=0.100.0",
-    "uvicorn>=0.23.0",
-    "websockets>=11.0.0",
-    "aiofiles>=23.0.0",
-    "pytest>=7.4.0",
-    "pytest-asyncio>=0.21.0",
-    "pytest-cov>=4.1.0",
-    "pytest-mock>=3.11.0",
-    "hypothesis>=6.82.0",
-    "black>=23.0.0",
-    "isort>=5.12.0",
-    "mypy>=1.5.0",
-    "pre-commit>=3.3.0",
-    # CUDA and GPU acceleration dependencies
-    "torch>=2.0.0",
-    "cupy-cuda12x>=12.0.0",
-    "numpy>=1.24.0",
-    "scipy>=1.10.0",
+    "cryptography>=50.0.2,<51",
+    "numpy>=2.0,<3",
+    "psutil>=7.0,<8",
+    "websockets>=15,<18",
+    "mnemonic>=0.21,<1",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=7.4.0",
-    "pytest-asyncio>=0.21.0",
-    "pytest-cov>=4.1.0",
-    "pytest-mock>=3.11.0",
-    "hypothesis>=6.82.0",
-    "black>=23.0.0",
-    "isort>=5.12.0",
-    "mypy>=1.5.0",
-    "pre-commit>=3.3.0",
-    "jupyter>=1.0.0",
-    "ipython>=8.0.0",
+    "pytest>=9,<10",
+    "pytest-asyncio>=1.3,<2",
+    "pytest-cov>=7,<8",
+    "pytest-mock>=3.15,<4",
+    "pytest-timeout>=2.4,<3",
+    "hypothesis>=6.150,<7",
+    "ruff>=0.14,<1",
+    "build>=1.3,<2",
 ]
+api = [
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.34,<1",
+    "aiofiles>=24,<26",
+    "PyJWT>=2.10,<3",
+    "strawberry-graphql>=0.260,<1",
+    "grpcio>=1.70,<2",
+]
+bridge = ["aiohttp>=3.13,<4", "web3>=7,<8", "base58>=2.1,<3"]
+cache = ["redis>=6,<9", "pymemcache>=4,<5"]
+ml = ["scipy>=1.15,<2", "pandas>=2.2,<4", "scikit-learn>=1.6,<2", "networkx>=3.4,<4"]
+ml-neural = ["dubchain[ml]", "torch>=2.6,<3", "torch-geometric>=2.6,<3"]
+cuda = ["torch>=2.6,<3", "cupy-cuda12x>=13,<15"]
 
 [project.urls]
-Homepage = "https://github.com/dubchain/dubchain"
-Repository = "https://github.com/dubchain/dubchain"
-Documentation = "https://dubchain.readthedocs.io"
-"Bug Tracker" = "https://github.com/dubchain/dubchain/issues"
+Homepage = "https://github.com/palaseus/dubchain"
+Repository = "https://github.com/palaseus/dubchain"
+Documentation = "https://github.com/palaseus/dubchain/tree/main/docs"
+"Bug Tracker" = "https://github.com/palaseus/dubchain/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.black]
 line-length = 88
-target-version = ['py310']
+target-version = ['py311']
 include = '\.pyi?$'
 extend-exclude = '''
 /(
@@ -96,7 +92,7 @@ line_length = 88
 known_first_party = ["dubchain"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
@@ -111,8 +107,10 @@ warn_unreachable = true
 strict_equality = true
 
 [tool.pytest.ini_options]
-minversion = "7.0"
-addopts = "-ra -q --strict-markers --strict-config"
+minversion = "9.0"
+addopts = "-ra -q --strict-markers --strict-config --import-mode=importlib"
+pythonpath = ["src"]
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 python_files = ["test_*.py", "*_test.py"]
 python_classes = ["Test*"]
@@ -149,3 +147,9 @@ exclude_lines = [
     "class .*\\bProtocol\\):",
     "@(abc\\.)?abstractmethod",
 ]
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E9", "F821", "F822", "F823"]

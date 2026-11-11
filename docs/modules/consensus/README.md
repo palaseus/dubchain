@@ -1,5 +1,10 @@
 # Consensus Mechanisms: A Deep Technical Analysis
 
+> 0.3.0 scope: this page contains research designs, illustrative pseudocode or
+> performance targets, not a verified deployment guide. The passing unit gate
+> does not certify these integrations, hardware results or coverage targets.
+> See [verification scope](../../testing/README.md) and the current module contracts before use.
+
 ## Abstract
 
 This document provides a comprehensive technical analysis of the consensus mechanisms implemented in DubChain. We examine the theoretical foundations, implementation details, security properties, and performance characteristics of each consensus algorithm.

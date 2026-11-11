@@ -1,6 +1,11 @@
 # DubChain Governance System
 
-A comprehensive, production-grade on-chain governance mechanism for blockchain platforms. This system provides modular, secure, auditable, and test-driven governance capabilities with support for multiple voting strategies, delegation, security defenses, and upgrade mechanisms.
+> 0.3.0 scope: this page contains research designs, illustrative pseudocode or
+> performance targets, not a verified deployment guide. The passing unit gate
+> does not certify these integrations, hardware results or coverage targets.
+> See [verification scope](../testing/README.md) and the current module contracts before use.
+
+A comprehensive, experimental on-chain governance mechanism for blockchain platforms. This system provides modular, secure, auditable, and test-driven governance capabilities with support for multiple voting strategies, delegation, security defenses, and upgrade mechanisms.
 
 ## Table of Contents
 
@@ -166,7 +171,7 @@ The system includes comprehensive attack detection mechanisms:
 
 1. **Clone the repository**:
    ```bash
-   git clone https://github.com/dubchain/dubchain.git
+   git clone https://github.com/palaseus/dubchain.git
    cd dubchain
    ```
 
@@ -439,8 +444,8 @@ python tests/test_governance_runner.py
 
 The governance system maintains high test coverage:
 - **Overall Coverage**: ≥90%
-- **Critical Paths**: 100% coverage for voting, execution, timelock, delegation, and treasury
-- **Security Components**: 100% coverage for attack detection and prevention
+- **Coverage target, unverified**: critical paths for voting, execution, timelock, delegation, and treasury
+- **Coverage target, unverified**: security components for attack detection and prevention
 - **Edge Cases**: Comprehensive coverage of edge cases and error conditions
 
 ## Security Considerations
@@ -541,8 +546,8 @@ This project is licensed under the MIT License - see the [LICENSE](../../LICENSE
 For support and questions:
 
 - **Documentation**: Check the [documentation](../README.md)
-- **Issues**: Report issues on [GitHub Issues](https://github.com/dubchain/dubchain/issues)
-- **Discussions**: Join discussions on [GitHub Discussions](https://github.com/dubchain/dubchain/discussions)
+- **Issues**: Report issues on [GitHub Issues](https://github.com/palaseus/dubchain/issues)
+- **Discussions**: Join discussions on [GitHub Discussions](https://github.com/palaseus/dubchain/discussions)
 - **Email**: Contact us at dev@dubchain.io
 
 ## Acknowledgments

@@ -1,75 +1,73 @@
-# Testing Guide
+# Testing and CI
 
-This document explains the testing framework and strategies used in DubChain.
+Run commands from the repository root with Python 3.11+ (local verification used
+Python 3.12). Install only the dependencies needed for a gate:
 
-## Testing Framework
-
-### Test Categories
-- **Unit Tests**: Individual component testing
-- **Integration Tests**: Component interaction testing
-- **Property-Based Tests**: Edge case discovery
-- **Performance Tests**: Benchmarking and optimization
-- **Security Tests**: Security and robustness testing
-
-### Test Structure
-```
-tests/
-├── unit/           # Unit tests
-├── integration/    # Integration tests
-├── property/       # Property-based tests
-├── performance/    # Performance tests
-└── fixtures/       # Test fixtures
-```
-
-## Running Tests
-
-### All Tests
 ```bash
-pytest
+python -m pip install -e ".[dev]"
+ruff check src
+python -m pip check
+python scripts/check_core.py --junitxml=core-results.xml
+python scripts/check_storage.py --junitxml=storage-results.xml
+python -m build
 ```
 
-### Specific Test Categories
+The configured Ruff gate checks syntax and undefined names; it is not a claim of
+full style, type or security coverage. Core and storage scripts select focused
+regression suites; inspect their source for exact selections.
+
+## Full unit gate
+
 ```bash
-pytest -m unit          # Unit tests
-pytest -m integration   # Integration tests
-pytest -m performance   # Performance tests
+python -m pip install -e ".[dev,api,bridge,ml,cache]"
+python -m pytest tests/unit --timeout=30 --junitxml=unit-results.xml
 ```
 
-### With Coverage
+The latest local run passed **4,111 tests, zero failures and zero errors**. It
+includes eleven transport/channel regressions, with actual localhost TCP framing,
+wrong-key/tamper/replay rejection, debiting-party consent, and genesis-import
+constraints. The previous focused core, cache and storage runs passed 861, 336
+and 374 tests respectively; these overlap the unit suite and are not additive.
+
+Some tests bind localhost sockets. A restricted sandbox must allow local socket
+creation; a sandbox denial is not evidence of an application networking failure.
+External cache clients are tested with controlled adapters; live Redis/Memcached
+servers and GPU hardware were not part of this verification.
+
 ```bash
-pytest --cov=dubchain --cov-report=html
+python -m pytest tests/unit/test_cache*.py --timeout=30
+python -m pytest tests/unit/test_network*.py tests/unit/test_state_channels*.py --timeout=30
 ```
 
-## Writing Tests
+Select by directory for the full unit gate. `-m unit` only selects explicitly
+marked tests and is not equivalent to `tests/unit`.
 
-### Unit Test Example
-```python
-def test_block_creation():
-    block = Block(
-        index=1,
-        timestamp=time.time(),
-        transactions=[],
-        previous_hash="0"
-    )
-    assert block.index == 1
-    assert block.hash is not None
+## Broader diagnostics
+
+```bash
+python -m pytest --continue-on-collection-errors --timeout=30 --junitxml=full-results.xml
+python -m pytest tests/unit --timeout=30 --cov=dubchain --cov-report=html
 ```
 
-### Integration Test Example
-```python
-def test_blockchain_operations():
-    blockchain = Blockchain()
-    wallet = Wallet.generate()
-    
-    tx = wallet.create_transaction("recipient", 100)
-    blockchain.add_transaction(tx)
-    block = blockchain.mine_block()
-    
-    assert len(blockchain.chain) == 2
-    assert block.transactions[0] == tx
-```
+The suite outside `tests/unit` is not claimed to pass. Older API, ML, performance,
+bridge and channel orchestration tests can expose incomplete interfaces or
+workload timeouts. Coverage must be generated; no 100% coverage is claimed.
+Hardware, property, fuzz, adversarial and integration tests require separate
+validation. Optional libraries alone do not complete missing service integrations.
 
-## Further Reading
+## CI
 
-- [Development Setup](../development/README.md)
-- [Contributing Guide](../contributing/README.md)
+[Checks](../../.github/workflows/checks.yml) runs core/build checks on Python
+3.11–3.14 and separate unit, cache, storage and broad diagnostic jobs. JUnit results
+are uploaded even on failures. The
+[performance workflow](../../.github/workflows/performance-regression.yml)
+publishes a bounded core report; a baseline must be supplied explicitly to enforce
+performance thresholds. CI targets other than Python 3.12 were not locally run.
+
+New regression tests should exercise externally observable behavior: committed
+SQLite visibility, real signature verification, rollback after partial work and
+bounded transport handling. Keep mock-based interface checks alongside these
+behavioral tests, and do not turn incomplete behavior into simulated success.
+
+See [contributing](../contributing/README.md) and
+[installation](../installation/README.md).

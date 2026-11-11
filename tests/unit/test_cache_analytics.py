@@ -58,10 +58,10 @@ class TestCacheMetrics:
         metrics = CacheMetrics()
         metrics.response_times = [1.0]
         metrics.update_percentiles()
-        # Percentiles are set to 0.0 when there's only one value
+        # Every percentile of a single observation equals that observation.
         assert len(metrics.response_time_percentiles) == 4
         assert all(
-            metrics.response_time_percentiles[p] == 0.0 for p in [50, 90, 95, 99]
+            metrics.response_time_percentiles[p] == 1.0 for p in [50, 90, 95, 99]
         )
 
     def test_update_percentiles_multiple_values(self):

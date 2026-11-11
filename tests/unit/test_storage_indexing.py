@@ -42,7 +42,7 @@ class TestIndexConfig:
 
         assert config.name == "test_index"
         assert config.table == "test_table"
-        assert config.columns == ["id", "name"]
+        assert config.columns == ("id", "name")
         assert config.index_type == IndexType.B_TREE
         assert config.unique is True
 
@@ -52,7 +52,7 @@ class TestIndexConfig:
 
         assert config.name == "test_index"
         assert config.table == "test_table"
-        assert config.columns == ["id"]
+        assert config.columns == ("id",)
         assert config.index_type == IndexType.B_TREE
         assert config.unique is False
 
@@ -230,11 +230,8 @@ class TestIndexManager:
 
     @pytest.fixture
     def index_manager(self):
-        """Fixture for index manager."""
-        from unittest.mock import Mock
-
-        mock_backend = Mock()
-        return IndexManager(mock_backend)
+        """Use a standalone manager for caller-managed in-memory postings."""
+        return IndexManager()
 
     def test_index_manager_creation(self):
         """Test creating index manager."""
@@ -325,12 +322,13 @@ class TestIndexManager:
         index = index_manager.create_index(config)
         index.insert("key1", "value1")
 
-        # Rebuild should clear and recreate
+        # Rebuilding preserves the indexed postings.
         index_manager.rebuild_index("test_index")
 
-        # Index should still exist but be empty
+        # Index and data should still exist.
         rebuilt_index = index_manager.get_index("test_index")
         assert rebuilt_index is not None
+        assert rebuilt_index.search("key1") == ["value1"]
 
     def test_get_table_indexes(self, index_manager):
         """Test getting indexes for a table."""

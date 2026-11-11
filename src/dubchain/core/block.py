@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from ..crypto.hashing import Hash, SHA256Hasher
 from ..crypto.merkle import MerkleTree
-from .transaction import Transaction
+from .transaction import Transaction, TransactionType
 
 
 @dataclass(frozen=True)
@@ -173,9 +173,39 @@ class Block:
     def get_total_transaction_fees(self, utxos: Dict[str, Any]) -> int:
         """Get the total transaction fees in this block."""
         total_fees = 0
+        available = dict(utxos)
         for tx in self.get_regular_transactions():
-            total_fees += tx.get_fee(utxos)
+            total_fees += tx.get_fee(available)
+            for key in tx.get_utxos_consumed():
+                available.pop(key, None)
+            available.update({utxo.get_key(): utxo for utxo in tx.get_utxos_created()})
         return total_fees
+
+    def validate_transactions(self, utxos: Dict[str, Any]) -> bool:
+        """Validate ordered spends without modifying the caller's UTXO set.
+
+        Outputs from earlier regular transactions can be spent in this block.
+        The current coinbase cannot be spent until a later block.
+        """
+        if not self.transactions or self.transactions[0].transaction_type != TransactionType.COINBASE:
+            return False
+        available = dict(utxos)
+        seen = set()
+        for index, tx in enumerate(self.transactions):
+            if index and tx.transaction_type == TransactionType.COINBASE:
+                return False
+            tx_hash = tx.get_hash()
+            if tx_hash in seen or not tx.is_valid(available):
+                return False
+            seen.add(tx_hash)
+            created = tx.get_utxos_created()
+            if any(utxo.get_key() in available for utxo in created):
+                return False
+            if index:
+                for key in tx.get_utxos_consumed():
+                    del available[key]
+                available.update({utxo.get_key(): utxo for utxo in created})
+        return True
 
     def get_total_gas_used(self) -> int:
         """Get the total gas used by all transactions."""
@@ -231,9 +261,8 @@ class Block:
                     return False
 
             # Validate all transactions
-            for tx in self.transactions:
-                if not tx.is_valid(utxos):
-                    return False
+            if not self.validate_transactions(utxos):
+                return False
 
             # Check gas usage
             if self.header.gas_used != self.get_total_gas_used():

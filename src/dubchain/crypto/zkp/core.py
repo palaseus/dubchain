@@ -12,7 +12,11 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
-from typing import Any, Callable, Dict, List, Optional, Protocol, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Protocol, Union
+
+
+if TYPE_CHECKING:
+    from .verification import BatchVerifier, ReplayProtection, VerificationCache
 
 
 class ZKPType(Enum):

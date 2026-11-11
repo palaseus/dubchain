@@ -1,5 +1,10 @@
 # ML Module Tests
 
+> 0.3.0: this is an optional diagnostic suite, separate from the verified unit
+> gate. Install `.[dev,ml]` from the repository root and provision required
+> hardware/services separately. The instructions and workload expectations below
+> are experimental; see [testing scope](../../docs/testing/README.md).
+
 This directory contains comprehensive unit and integration tests for all ML components.
 
 ## Test Files

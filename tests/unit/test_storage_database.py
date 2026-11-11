@@ -243,16 +243,16 @@ class TestSQLiteBackend:
         """Test query caching."""
         with backend:
             # First query - should miss cache
-            result1 = backend.execute_query("SELECT 1 as test")
+            result1 = backend.execute_query("SELECT 1 as test", cacheable=True)
             assert result1.cache_hit is False
 
             # Second identical query - should hit cache
-            result2 = backend.execute_query("SELECT 1 as test")
+            result2 = backend.execute_query("SELECT 1 as test", cacheable=True)
             assert result2.cache_hit is True
 
             # Non-SELECT query should not be cached
             backend.execute_query("CREATE TABLE test (id INTEGER)")
-            result3 = backend.execute_query("SELECT 1 as test")
+            result3 = backend.execute_query("SELECT 1 as test", cacheable=True)
             assert result3.cache_hit is False  # Cache was cleared
 
     def test_slow_query_detection(self, backend):
@@ -992,10 +992,10 @@ class TestBackupManager:
 
         assert plan.target_backup.backup_id == backup_info.backup_id
         assert plan.recovery_type == "full_restore"
-        assert plan.estimated_time > 0
+        assert plan.estimated_time is None
         assert len(plan.steps) > 0
         assert len(plan.rollback_plan) > 0
-        assert plan.data_loss_risk == "low"
+        assert plan.data_loss_risk == "unknown"
 
     def test_context_manager(self, backup_manager):
         """Test backup manager as context manager."""

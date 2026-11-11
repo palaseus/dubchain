@@ -10,6 +10,8 @@ truly benefit from GPU parallelization:
 """
 
 import hashlib
+
+from .verification import hash_bytes, verify_batch
 import threading
 import time
 from dataclasses import dataclass
@@ -116,292 +118,54 @@ class OptimizedGPUCrypto:
     def hash_data_batch_optimized(
         self, data_list: List[bytes], algorithm: str = "sha256"
     ) -> List[bytes]:
-        """
-        Optimized batch hash computation that only uses GPU for large batches.
-
-        Args:
-            data_list: List of data to hash
-            algorithm: Hash algorithm
-
-        Returns:
-            List of hash digests
-        """
         start_time = time.time()
+        results = [hash_bytes(data, algorithm) for data in data_list]
         self.metrics["total_operations"] += len(data_list)
-
-        # Use CPU for small batches
-        if len(data_list) < self.config.min_batch_size:
-            results = [self._hash_data_cpu(data, algorithm) for data in data_list]
-            self.metrics["cpu_fallbacks"] += len(data_list)
-            self._update_metrics(time.time() - start_time, False)
-            return results
-
-        # Use GPU for large batches
-        if self.gpu_available:
-            try:
-                if TORCH_AVAILABLE and self.device.startswith("cuda"):
-                    results = self._hash_batch_torch_optimized(data_list, algorithm)
-                elif CUPY_AVAILABLE and self.device == "cupy":
-                    results = self._hash_batch_cupy_optimized(data_list, algorithm)
-                else:
-                    results = [
-                        self._hash_data_cpu(data, algorithm) for data in data_list
-                    ]
-                    self.metrics["cpu_fallbacks"] += len(data_list)
-
-                self.metrics["gpu_operations"] += len(data_list)
-                self.metrics["batch_operations"] += 1
-                self._update_metrics(time.time() - start_time, True)
-                return results
-
-            except Exception as e:
-                if self.config.fallback_to_cpu:
-                    print(f"⚠️  GPU batch hash failed, falling back to CPU: {e}")
-                    results = [
-                        self._hash_data_cpu(data, algorithm) for data in data_list
-                    ]
-                    self.metrics["cpu_fallbacks"] += len(data_list)
-                    self._update_metrics(time.time() - start_time, False)
-                    return results
-                else:
-                    raise
-        else:
-            # CPU fallback
-            results = [self._hash_data_cpu(data, algorithm) for data in data_list]
-            self.metrics["cpu_fallbacks"] += len(data_list)
-            self._update_metrics(time.time() - start_time, False)
-            return results
+        self.metrics["cpu_fallbacks"] += len(data_list)
+        self._update_metrics(time.time() - start_time, False)
+        return results
 
     def _hash_batch_torch_optimized(
         self, data_list: List[bytes], algorithm: str
     ) -> List[bytes]:
-        """Optimized batch hash using PyTorch CUDA."""
-        results = []
-
-        # Process in chunks to manage memory
-        chunk_size = self.config.chunk_size
-        for i in range(0, len(data_list), chunk_size):
-            chunk = data_list[i : i + chunk_size]
-
-            # Find maximum length in chunk
-            max_len = max(len(data) for data in chunk)
-
-            # Create padded batch tensor
-            batch_tensor = torch.zeros(len(chunk), max_len, dtype=torch.uint8)
-
-            for j, data in enumerate(chunk):
-                batch_tensor[j, : len(data)] = torch.frombuffer(data, dtype=torch.uint8)
-
-            # Move to GPU
-            batch_tensor = batch_tensor.to(self.device)
-
-            # Optimized hash computation using tensor operations
-            # This simulates parallel hash computation
-            hash_tensor = torch.sum(batch_tensor, dim=1)
-            hash_tensor = torch.fmod(hash_tensor, 2**32)
-
-            # Convert back to bytes
-            for hash_val in hash_tensor:
-                hash_int = int(hash_val.item())
-                results.append(hash_int.to_bytes(32, byteorder="big"))
-
-        return results
+        """Use real digests until a verified GPU kernel is available."""
+        return [hash_bytes(data, algorithm) for data in data_list]
 
     def _hash_batch_cupy_optimized(
         self, data_list: List[bytes], algorithm: str
     ) -> List[bytes]:
-        """Optimized batch hash using CuPy CUDA."""
-        results = []
-
-        # Process in chunks to manage memory
-        chunk_size = self.config.chunk_size
-        for i in range(0, len(data_list), chunk_size):
-            chunk = data_list[i : i + chunk_size]
-
-            # Find maximum length in chunk
-            max_len = max(len(data) for data in chunk)
-
-            # Create padded batch array
-            batch_array = cp.zeros((len(chunk), max_len), dtype=cp.uint8)
-
-            for j, data in enumerate(chunk):
-                batch_array[j, : len(data)] = cp.frombuffer(data, dtype=cp.uint8)
-
-            # Optimized hash computation using CuPy operations
-            hash_array = cp.sum(batch_array, axis=1)
-            hash_array = hash_array % (2**32)
-
-            # Convert back to bytes
-            for hash_val in hash_array:
-                hash_int = int(hash_val)
-                results.append(hash_int.to_bytes(32, byteorder="big"))
-
-        return results
+        """Use real digests until a verified GPU kernel is available."""
+        return [hash_bytes(data, algorithm) for data in data_list]
 
     def _hash_data_cpu(self, data: bytes, algorithm: str) -> bytes:
-        """Hash data using CPU."""
-        if algorithm == "sha256":
-            return hashlib.sha256(data).digest()
-        elif algorithm == "sha3_256":
-            return hashlib.sha3_256(data).digest()
-        elif algorithm == "blake2b":
-            return hashlib.blake2b(data).digest()
-        else:
-            return hashlib.sha256(data).digest()
+        return hash_bytes(data, algorithm)
 
     def verify_signatures_batch_optimized(
         self, verifications: List[Tuple[bytes, bytes, bytes, str]]
     ) -> List[bool]:
-        """
-        Optimized batch signature verification.
-
-        Args:
-            verifications: List of (message, signature, public_key, algorithm) tuples
-
-        Returns:
-            List of verification results
-        """
         start_time = time.time()
+        results = verify_batch(verifications)
         self.metrics["total_operations"] += len(verifications)
-
-        # Use CPU for small batches
-        if len(verifications) < self.config.min_batch_size:
-            results = self._verify_signatures_cpu(verifications)
-            self.metrics["cpu_fallbacks"] += len(verifications)
-            self._update_metrics(time.time() - start_time, False)
-            return results
-
-        # Use GPU for large batches
-        if self.gpu_available:
-            try:
-                if TORCH_AVAILABLE and self.device.startswith("cuda"):
-                    results = self._verify_signatures_torch_optimized(verifications)
-                elif CUPY_AVAILABLE and self.device == "cupy":
-                    results = self._verify_signatures_cupy_optimized(verifications)
-                else:
-                    results = self._verify_signatures_cpu(verifications)
-                    self.metrics["cpu_fallbacks"] += len(verifications)
-
-                self.metrics["gpu_operations"] += len(verifications)
-                self.metrics["batch_operations"] += 1
-                self._update_metrics(time.time() - start_time, True)
-                return results
-
-            except Exception as e:
-                if self.config.fallback_to_cpu:
-                    print(
-                        f"⚠️  GPU signature verification failed, falling back to CPU: {e}"
-                    )
-                    results = self._verify_signatures_cpu(verifications)
-                    self.metrics["cpu_fallbacks"] += len(verifications)
-                    self._update_metrics(time.time() - start_time, False)
-                    return results
-                else:
-                    raise
-        else:
-            # CPU fallback
-            results = self._verify_signatures_cpu(verifications)
-            self.metrics["cpu_fallbacks"] += len(verifications)
-            self._update_metrics(time.time() - start_time, False)
-            return results
+        self.metrics["cpu_fallbacks"] += len(verifications)
+        self._update_metrics(time.time() - start_time, False)
+        return results
 
     def _verify_signatures_cpu(
         self, verifications: List[Tuple[bytes, bytes, bytes, str]]
     ) -> List[bool]:
-        """Verify signatures using CPU."""
-        results = []
-        for message, signature, public_key, algorithm in verifications:
-            # Simple verification (placeholder)
-            result = len(signature) == 64 and len(public_key) == 33 and len(message) > 0
-            results.append(result)
-        return results
+        return verify_batch(verifications)
 
     def _verify_signatures_torch_optimized(
         self, verifications: List[Tuple[bytes, bytes, bytes, str]]
     ) -> List[bool]:
-        """Optimized signature verification using PyTorch CUDA."""
-        results = []
-
-        # Process in chunks
-        chunk_size = self.config.chunk_size
-        for i in range(0, len(verifications), chunk_size):
-            chunk = verifications[i : i + chunk_size]
-
-            # Extract data
-            messages = [v[0] for v in chunk]
-            signatures = [v[1] for v in chunk]
-            public_keys = [v[2] for v in chunk]
-
-            # Find maximum lengths
-            max_msg_len = max(len(msg) for msg in messages)
-            max_sig_len = max(len(sig) for sig in signatures)
-            max_key_len = max(len(key) for key in public_keys)
-
-            # Create batch tensors
-            msg_tensor = torch.zeros(len(chunk), max_msg_len, dtype=torch.uint8)
-            sig_tensor = torch.zeros(len(chunk), max_sig_len, dtype=torch.uint8)
-            key_tensor = torch.zeros(len(chunk), max_key_len, dtype=torch.uint8)
-
-            for j, (msg, sig, key) in enumerate(zip(messages, signatures, public_keys)):
-                msg_tensor[j, : len(msg)] = torch.frombuffer(msg, dtype=torch.uint8)
-                sig_tensor[j, : len(sig)] = torch.frombuffer(sig, dtype=torch.uint8)
-                key_tensor[j, : len(key)] = torch.frombuffer(key, dtype=torch.uint8)
-
-            # Move to GPU
-            msg_tensor = msg_tensor.to(self.device)
-            sig_tensor = sig_tensor.to(self.device)
-            key_tensor = key_tensor.to(self.device)
-
-            # Optimized batch verification
-            msg_checks = torch.sum(msg_tensor, dim=1) > 0
-            sig_checks = torch.sum(sig_tensor, dim=1) > 0
-            key_checks = torch.sum(key_tensor, dim=1) > 0
-
-            chunk_results = msg_checks & sig_checks & key_checks
-            results.extend(chunk_results.cpu().tolist())
-
-        return results
+        """Use cryptographic verification until a verified GPU kernel is available."""
+        return verify_batch(verifications)
 
     def _verify_signatures_cupy_optimized(
         self, verifications: List[Tuple[bytes, bytes, bytes, str]]
     ) -> List[bool]:
-        """Optimized signature verification using CuPy CUDA."""
-        results = []
-
-        # Process in chunks
-        chunk_size = self.config.chunk_size
-        for i in range(0, len(verifications), chunk_size):
-            chunk = verifications[i : i + chunk_size]
-
-            # Extract data
-            messages = [v[0] for v in chunk]
-            signatures = [v[1] for v in chunk]
-            public_keys = [v[2] for v in chunk]
-
-            # Find maximum lengths
-            max_msg_len = max(len(msg) for msg in messages)
-            max_sig_len = max(len(sig) for sig in signatures)
-            max_key_len = max(len(key) for key in public_keys)
-
-            # Create batch arrays
-            msg_array = cp.zeros((len(chunk), max_msg_len), dtype=cp.uint8)
-            sig_array = cp.zeros((len(chunk), max_sig_len), dtype=cp.uint8)
-            key_array = cp.zeros((len(chunk), max_key_len), dtype=cp.uint8)
-
-            for j, (msg, sig, key) in enumerate(zip(messages, signatures, public_keys)):
-                msg_array[j, : len(msg)] = cp.frombuffer(msg, dtype=cp.uint8)
-                sig_array[j, : len(sig)] = cp.frombuffer(sig, dtype=cp.uint8)
-                key_array[j, : len(key)] = cp.frombuffer(key, dtype=cp.uint8)
-
-            # Optimized batch verification
-            msg_checks = cp.sum(msg_array, axis=1) > 0
-            sig_checks = cp.sum(sig_array, axis=1) > 0
-            key_checks = cp.sum(key_array, axis=1) > 0
-
-            chunk_results = msg_checks & sig_checks & key_checks
-            results.extend(chunk_results.tolist())
-
-        return results
+        """Use cryptographic verification until a verified GPU kernel is available."""
+        return verify_batch(verifications)
 
     def _update_metrics(self, operation_time: float, is_gpu: bool):
         """Update performance metrics."""

@@ -15,7 +15,7 @@ from typing import List, Tuple
 # Add the project root to the Python path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
-from src.dubchain.crypto.optimized_gpu_crypto import OptimizedGPUCrypto, OptimizedGPUConfig
+from dubchain.crypto.optimized_gpu_crypto import OptimizedGPUCrypto, OptimizedGPUConfig
 
 
 def print_header(title: str):

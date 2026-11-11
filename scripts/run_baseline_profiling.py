@@ -163,6 +163,7 @@ class DubChainBaselineProfiler:
         
         # Blockchain operations workload
         def blockchain_operations_workload():
+            from dubchain.core.block import Block
             from dubchain.core.blockchain import Blockchain
             blockchain = Blockchain()
             # Simulate some operations
@@ -341,7 +342,7 @@ class DubChainBaselineProfiler:
             for i in range(500):
                 cache.get(f"key_{i}")
                 
-            return cache.size
+            return cache.size()
             
         workloads["cache_operations"] = cache_operations_workload
         

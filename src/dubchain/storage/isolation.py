@@ -1,714 +1,622 @@
-"""
-Database Isolation and Transaction Management for DubChain
+"""Owned SQLite transactions and process-local advisory resource locks."""
 
-This module provides comprehensive isolation capabilities including:
-- Transaction isolation levels
-- Lock management
-- Deadlock detection and resolution
-- MVCC (Multi-Version Concurrency Control)
-- Snapshot isolation
-- Read/write isolation
-"""
-
+from collections import defaultdict
+from dataclasses import dataclass, field, replace
+from enum import Enum
+import math
+from pathlib import Path
+import sqlite3
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
-from enum import Enum
-from typing import Any, Dict, List, Optional, Set, Tuple
-from collections import defaultdict, deque
+import weakref
 
-from ..errors import ClientError
-from ..logging import get_logger
+from .database import DatabaseError, IsolationLevel, SQLiteBackend
 
-logger = get_logger(__name__)
 
-class IsolationLevel(Enum):
-    """Transaction isolation levels."""
-    READ_UNCOMMITTED = "read_uncommitted"
-    READ_COMMITTED = "read_committed"
-    REPEATABLE_READ = "repeatable_read"
-    SERIALIZABLE = "serializable"
-    SNAPSHOT = "snapshot"
+class IsolationError(DatabaseError):
+    pass
+
+
+class DeadlockError(IsolationError):
+    pass
+
+
+class TransactionConflictError(IsolationError):
+    pass
+
+
+class TransactionTimeoutError(IsolationError):
+    pass
+
+
+class TransactionState(Enum):
+    ACTIVE = "active"
+    COMMITTED = "committed"
+    ABORTED = "aborted"
+    BLOCKED = "blocked"
+    WAITING = "waiting"
+
+
+TransactionStatus = TransactionState
+
 
 class LockType(Enum):
-    """Lock types."""
     SHARED = "shared"
     EXCLUSIVE = "exclusive"
     INTENT_SHARED = "intent_shared"
     INTENT_EXCLUSIVE = "intent_exclusive"
     SHARED_INTENT_EXCLUSIVE = "shared_intent_exclusive"
 
+
 class LockMode(Enum):
-    """Lock modes."""
     READ = "read"
     WRITE = "write"
     UPDATE = "update"
 
-class TransactionStatus(Enum):
-    """Transaction status."""
-    ACTIVE = "active"
-    COMMITTED = "committed"
-    ABORTED = "aborted"
-    BLOCKED = "blocked"
 
 @dataclass
 class Lock:
-    """Lock information."""
     lock_id: str
-    resource_id: str
     transaction_id: str
+    resource: str
     lock_type: LockType
-    granted_at: float
-    timeout: Optional[float] = None
+    mode: LockMode
+    acquired_at: float
+    timeout: float = 30.0
+    is_granted: bool = False
+    waiting_transactions: set = field(default_factory=set)
+
 
 @dataclass
 class Transaction:
-    """Transaction information."""
     transaction_id: str
+    state: TransactionState
     isolation_level: IsolationLevel
-    status: TransactionStatus
     started_at: float
-    committed_at: Optional[float] = None
-    aborted_at: Optional[float] = None
-    locks: Set[str] = field(default_factory=set)
-    snapshot_version: Optional[int] = None
-    read_set: Set[str] = field(default_factory=set)
-    write_set: Set[str] = field(default_factory=set)
+    timeout: float = 30.0
+    read_set: set = field(default_factory=set)
+    write_set: set = field(default_factory=set)
+    locks: dict = field(default_factory=dict)
+    waiting_for: str | None = None
+    retry_count: int = 0
+    max_retries: int = 3
+
+    @property
+    def status(self):
+        return self.state
+
+
+@dataclass
+class DeadlockInfo:
+    cycle: list
+    transactions: list
+    detected_at: float
+    resolution_strategy: str = "abort_youngest"
+
 
 @dataclass
 class IsolationConfig:
-    """Isolation configuration."""
     default_isolation_level: IsolationLevel = IsolationLevel.READ_COMMITTED
-    lock_timeout: float = 30.0  # seconds
-    deadlock_detection_interval: float = 1.0  # seconds
-    max_transaction_age: float = 300.0  # seconds
-    enable_mvcc: bool = True
-    enable_snapshot_isolation: bool = True
+    lock_timeout: float = 30.0
+    deadlock_detection_interval: float = 1.0
+    max_transaction_age: float = 300.0
     max_concurrent_transactions: int = 1000
 
+    def __post_init__(self):
+        IsolationLevel(self.default_isolation_level)
+        for value in (
+            self.lock_timeout,
+            self.deadlock_detection_interval,
+            self.max_transaction_age,
+        ):
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError("Isolation timeouts must be finite and positive")
+        if (
+            type(self.max_concurrent_transactions) is not int
+            or self.max_concurrent_transactions <= 0
+        ):
+            raise ValueError("Transaction limit must be a positive integer")
+
+
+_COMPATIBLE = {
+    LockType.SHARED: {LockType.SHARED, LockType.INTENT_SHARED},
+    LockType.INTENT_SHARED: {
+        LockType.SHARED,
+        LockType.INTENT_SHARED,
+        LockType.INTENT_EXCLUSIVE,
+        LockType.SHARED_INTENT_EXCLUSIVE,
+    },
+    LockType.INTENT_EXCLUSIVE: {LockType.INTENT_SHARED, LockType.INTENT_EXCLUSIVE},
+    LockType.SHARED_INTENT_EXCLUSIVE: {LockType.INTENT_SHARED},
+    LockType.EXCLUSIVE: set(),
+}
+
+
+def _copy_lock(lock):
+    return replace(lock, waiting_transactions=set(lock.waiting_transactions))
+
+
+def _copy_transaction(transaction):
+    return replace(
+        transaction,
+        read_set=set(transaction.read_set),
+        write_set=set(transaction.write_set),
+        locks={key: _copy_lock(lock) for key, lock in transaction.locks.items()},
+    )
+
+
 class LockManager:
-    """Lock manager for resource locking."""
-    
-    def __init__(self, config: IsolationConfig):
-        """Initialize lock manager."""
-        self.config = config
-        self.locks: Dict[str, Lock] = {}
-        self.resource_locks: Dict[str, List[str]] = defaultdict(list)
-        self.transaction_locks: Dict[str, Set[str]] = defaultdict(set)
-        self.lock_queue: Dict[str, deque] = defaultdict(deque)
-        self.lock_mutex = threading.RLock()
-        
-        logger.info("Initialized lock manager")
-    
-    def acquire_lock(self, transaction_id: str, resource_id: str, 
-                    lock_type: LockType, timeout: Optional[float] = None) -> bool:
-        """Acquire a lock on a resource."""
-        try:
-            with self.lock_mutex:
-                timeout = timeout or self.config.lock_timeout
-                lock_id = str(uuid.uuid4())
-                
-                # Check if lock can be granted immediately
-                if self._can_grant_lock(resource_id, lock_type):
-                    lock = Lock(
-                        lock_id=lock_id,
-                        resource_id=resource_id,
-                        transaction_id=transaction_id,
-                        lock_type=lock_type,
-                        granted_at=time.time()
-                    )
-                    
-                    self.locks[lock_id] = lock
-                    self.resource_locks[resource_id].append(lock_id)
-                    self.transaction_locks[transaction_id].add(lock_id)
-                    
-                    logger.debug(f"Granted lock {lock_id} to transaction {transaction_id}")
-                    return True
-                
-                # Add to lock queue
-                self.lock_queue[resource_id].append({
-                    'transaction_id': transaction_id,
-                    'lock_type': lock_type,
-                    'timeout': time.time() + timeout,
-                    'lock_id': lock_id
-                })
-                
-                logger.debug(f"Queued lock request for transaction {transaction_id}")
-                return False
-                
-        except Exception as e:
-            logger.error(f"Error acquiring lock: {e}")
-            return False
-    
-    def release_lock(self, transaction_id: str, resource_id: str) -> bool:
-        """Release a lock on a resource."""
-        try:
-            with self.lock_mutex:
-                # Find locks to release
-                locks_to_release = []
-                for lock_id in self.transaction_locks[transaction_id]:
-                    lock = self.locks.get(lock_id)
-                    if lock and lock.resource_id == resource_id:
-                        locks_to_release.append(lock_id)
-                
-                # Release locks
-                for lock_id in locks_to_release:
-                    self._release_single_lock(lock_id)
-                
-                # Process lock queue
-                self._process_lock_queue(resource_id)
-                
-                logger.debug(f"Released locks for transaction {transaction_id} on resource {resource_id}")
-                return True
-                
-        except Exception as e:
-            logger.error(f"Error releasing lock: {e}")
-            return False
-    
-    def release_all_locks(self, transaction_id: str) -> bool:
-        """Release all locks for a transaction."""
-        try:
-            with self.lock_mutex:
-                locks_to_release = list(self.transaction_locks[transaction_id])
-                
-                for lock_id in locks_to_release:
-                    self._release_single_lock(lock_id)
-                
-                logger.debug(f"Released all locks for transaction {transaction_id}")
-                return True
-                
-        except Exception as e:
-            logger.error(f"Error releasing all locks: {e}")
-            return False
-    
-    def _can_grant_lock(self, resource_id: str, lock_type: LockType) -> bool:
-        """Check if a lock can be granted."""
-        existing_locks = self.resource_locks.get(resource_id, [])
-        
-        if not existing_locks:
-            return True
-        
-        # Check compatibility
-        for lock_id in existing_locks:
-            existing_lock = self.locks.get(lock_id)
-            if existing_lock and not self._are_locks_compatible(existing_lock.lock_type, lock_type):
-                return False
-        
-        return True
-    
-    def _are_locks_compatible(self, existing_type: LockType, requested_type: LockType) -> bool:
-        """Check if two lock types are compatible."""
-        compatibility_matrix = {
-            LockType.SHARED: {LockType.SHARED, LockType.INTENT_SHARED},
-            LockType.EXCLUSIVE: set(),
-            LockType.INTENT_SHARED: {LockType.SHARED, LockType.INTENT_SHARED, LockType.INTENT_EXCLUSIVE},
-            LockType.INTENT_EXCLUSIVE: {LockType.INTENT_SHARED},
-            LockType.SHARED_INTENT_EXCLUSIVE: {LockType.INTENT_SHARED}
-        }
-        
-        return requested_type in compatibility_matrix.get(existing_type, set())
-    
-    def _release_single_lock(self, lock_id: str) -> None:
-        """Release a single lock."""
-        if lock_id not in self.locks:
-            return
-        
-        lock = self.locks[lock_id]
-        
-        # Remove from resource locks
-        if lock.resource_id in self.resource_locks:
-            try:
-                self.resource_locks[lock.resource_id].remove(lock_id)
-            except ValueError:
-                pass
-        
-        # Remove from transaction locks
-        if lock.transaction_id in self.transaction_locks:
-            self.transaction_locks[lock.transaction_id].discard(lock_id)
-        
-        # Remove lock
-        del self.locks[lock_id]
-    
-    def _process_lock_queue(self, resource_id: str) -> None:
-        """Process lock queue for a resource."""
-        queue = self.lock_queue.get(resource_id, deque())
-        
-        while queue:
-            request = queue[0]
-            
-            # Check timeout
-            if time.time() > request['timeout']:
-                queue.popleft()
+    """Nonblocking acquisition with FIFO waiters and explicit owner release."""
+
+    def __init__(self, config=None):
+        self.config = config or IsolationConfig()
+        self._locks = {}
+        self._deadlines = {}
+        self._lock = threading.RLock()
+
+    def _process(self, resource):
+        locks = self._locks.get(resource, [])
+        now = time.monotonic()
+        expired = [
+            lock
+            for lock in locks
+            if not lock.is_granted and self._deadlines[lock.lock_id] <= now
+        ]
+        for lock in expired:
+            locks.remove(lock)
+            self._deadlines.pop(lock.lock_id, None)
+        earlier = []
+        for lock in locks:
+            lock.waiting_transactions.clear()
+            if lock.is_granted:
                 continue
-            
-            # Check if lock can be granted
-            if self._can_grant_lock(resource_id, request['lock_type']):
-                lock = Lock(
-                    lock_id=request['lock_id'],
-                    resource_id=resource_id,
-                    transaction_id=request['transaction_id'],
-                    lock_type=request['lock_type'],
-                    granted_at=time.time()
-                )
-                
-                self.locks[request['lock_id']] = lock
-                self.resource_locks[resource_id].append(request['lock_id'])
-                self.transaction_locks[request['transaction_id']].add(request['lock_id'])
-                
-                queue.popleft()
-                
-                logger.debug(f"Granted queued lock {request['lock_id']}")
+            blockers = [
+                held
+                for held in locks
+                if held.is_granted
+                and held.transaction_id != lock.transaction_id
+                and held.lock_type not in _COMPATIBLE[lock.lock_type]
+            ]
+            blockers += [
+                waiter
+                for waiter in earlier
+                if waiter.transaction_id != lock.transaction_id
+            ]
+            if blockers:
+                for held in blockers:
+                    held.waiting_transactions.add(lock.transaction_id)
+                earlier.append(lock)
             else:
-                break
+                lock.is_granted = True
+                lock.acquired_at = time.time()
+                self._deadlines.pop(lock.lock_id, None)
+        if not locks:
+            self._locks.pop(resource, None)
 
-class DeadlockDetector:
-    """Deadlock detection and resolution."""
-    
-    def __init__(self, lock_manager: LockManager):
-        """Initialize deadlock detector."""
-        self.lock_manager = lock_manager
-        self.running = False
-        self.detection_thread = None
-        
-        logger.info("Initialized deadlock detector")
-    
-    def start(self) -> None:
-        """Start deadlock detection."""
-        self.running = True
-        self.detection_thread = threading.Thread(target=self._detection_loop, daemon=True)
-        self.detection_thread.start()
-        
-        logger.info("Deadlock detector started")
-    
-    def stop(self) -> None:
-        """Stop deadlock detection."""
-        self.running = False
-        if self.detection_thread:
-            self.detection_thread.join(timeout=5)
-        
-        logger.info("Deadlock detector stopped")
-    
-    def _detection_loop(self) -> None:
-        """Deadlock detection loop."""
-        while self.running:
-            try:
-                time.sleep(1.0)  # Check every second
-                
-                if self.running:
-                    deadlocks = self._detect_deadlocks()
-                    
-                    for deadlock in deadlocks:
-                        self._resolve_deadlock(deadlock)
-                
-            except Exception as e:
-                logger.error(f"Error in deadlock detection loop: {e}")
-    
-    def _detect_deadlocks(self) -> List[List[str]]:
-        """Detect deadlocks using wait-for graph."""
-        try:
-            # Build wait-for graph
-            wait_for_graph = self._build_wait_for_graph()
-            
-            # Find cycles
-            deadlocks = []
-            visited = set()
-            
-            for transaction_id in wait_for_graph:
-                if transaction_id not in visited:
-                    cycle = self._find_cycle(wait_for_graph, transaction_id, visited)
+    def acquire_lock(
+        self, transaction_id, resource, lock_type, mode=LockMode.READ, timeout=None
+    ):
+        timeout = self.config.lock_timeout if timeout is None else timeout
+        if not transaction_id or not isinstance(resource, str) or not resource:
+            raise IsolationError("Transaction and resource names are required")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise TransactionTimeoutError("Lock timeout must be finite and positive")
+        lock_type, mode = LockType(lock_type), LockMode(mode)
+        with self._lock:
+            self._process(resource)
+            for lock in self._locks.get(resource, []):
+                if lock.transaction_id == transaction_id and (
+                    lock.lock_type == lock_type
+                    or (lock.is_granted and lock.lock_type == LockType.EXCLUSIVE)
+                ):
+                    return lock.is_granted
+            lock = Lock(
+                uuid.uuid4().hex,
+                transaction_id,
+                resource,
+                lock_type,
+                mode,
+                time.time(),
+                timeout,
+            )
+            self._locks.setdefault(resource, []).append(lock)
+            self._deadlines[lock.lock_id] = time.monotonic() + timeout
+            self._process(resource)
+            return lock.is_granted
+
+    def release_lock(self, transaction_id, resource):
+        with self._lock:
+            locks = self._locks.get(resource, [])
+            owned = [lock for lock in locks if lock.transaction_id == transaction_id]
+            for lock in owned:
+                locks.remove(lock)
+                self._deadlines.pop(lock.lock_id, None)
+            self._process(resource)
+            return bool(owned)
+
+    def release_all_locks(self, transaction_id):
+        with self._lock:
+            return sum(
+                self.release_lock(transaction_id, resource)
+                for resource in list(self._locks)
+            )
+
+    def get_locks_for_transaction(self, transaction_id):
+        with self._lock:
+            for resource in list(self._locks):
+                self._process(resource)
+            return [
+                _copy_lock(lock)
+                for locks in self._locks.values()
+                for lock in locks
+                if lock.transaction_id == transaction_id
+            ]
+
+    def snapshot(self):
+        with self._lock:
+            for resource in list(self._locks):
+                self._process(resource)
+            return {
+                resource: [_copy_lock(lock) for lock in locks]
+                for resource, locks in self._locks.items()
+            }
+
+    def detect_deadlock(self, transactions):
+        with self._lock:
+            graph = defaultdict(set)
+            for locks in self.snapshot().values():
+                earlier = []
+                for waiter in locks:
+                    if waiter.is_granted:
+                        continue
+                    graph[waiter.transaction_id].update(
+                        lock.transaction_id
+                        for lock in locks
+                        if lock.is_granted
+                        and lock.transaction_id != waiter.transaction_id
+                        and lock.lock_type not in _COMPATIBLE[waiter.lock_type]
+                    )
+                    graph[waiter.transaction_id].update(
+                        lock.transaction_id
+                        for lock in earlier
+                        if lock.transaction_id != waiter.transaction_id
+                    )
+                    earlier.append(waiter)
+            for transaction in transactions.values():
+                if transaction.waiting_for:
+                    graph[transaction.transaction_id].add(transaction.waiting_for)
+            done, path = set(), []
+
+            def visit(vertex):
+                if vertex in path:
+                    return path[path.index(vertex) :]
+                if vertex in done:
+                    return None
+                path.append(vertex)
+                for successor in sorted(graph.get(vertex, ())):
+                    cycle = visit(successor)
                     if cycle:
-                        deadlocks.append(cycle)
-            
-            return deadlocks
-            
-        except Exception as e:
-            logger.error(f"Error detecting deadlocks: {e}")
-            return []
-    
-    def _build_wait_for_graph(self) -> Dict[str, Set[str]]:
-        """Build wait-for graph."""
-        wait_for_graph = defaultdict(set)
-        
-        with self.lock_manager.lock_mutex:
-            # For each resource, find transactions waiting for locks held by other transactions
-            for resource_id, lock_ids in self.lock_manager.resource_locks.items():
-                if len(lock_ids) > 1:
-                    # Find transactions holding locks
-                    holding_transactions = set()
-                    for lock_id in lock_ids:
-                        lock = self.lock_manager.locks.get(lock_id)
-                        if lock:
-                            holding_transactions.add(lock.transaction_id)
-                    
-                    # Find transactions waiting for locks
-                    queue = self.lock_manager.lock_queue.get(resource_id, deque())
-                    for request in queue:
-                        waiting_transaction = request['transaction_id']
-                        for holding_transaction in holding_transactions:
-                            if waiting_transaction != holding_transaction:
-                                wait_for_graph[waiting_transaction].add(holding_transaction)
-        
-        return dict(wait_for_graph)
-    
-    def _find_cycle(self, graph: Dict[str, Set[str]], start: str, visited: Set[str]) -> Optional[List[str]]:
-        """Find cycle in graph starting from start node."""
-        def dfs(node: str, path: List[str]) -> Optional[List[str]]:
-            if node in path:
-                # Found cycle
-                cycle_start = path.index(node)
-                return path[cycle_start:] + [node]
-            
-            if node in visited:
+                        return cycle
+                path.pop()
+                done.add(vertex)
                 return None
-            
-            visited.add(node)
-            path.append(node)
-            
-            for neighbor in graph.get(node, set()):
-                cycle = dfs(neighbor, path)
+
+            for vertex in sorted(graph):
+                cycle = visit(vertex)
                 if cycle:
-                    return cycle
-            
-            path.pop()
+                    return DeadlockInfo(
+                        cycle,
+                        [
+                            _copy_transaction(transactions[key])
+                            for key in cycle
+                            if key in transactions
+                        ],
+                        time.time(),
+                    )
             return None
-        
-        return dfs(start, [])
-    
-    def _resolve_deadlock(self, deadlock: List[str]) -> None:
-        """Resolve deadlock by aborting a transaction."""
-        try:
-            # Choose transaction to abort (simplified: abort the first one)
-            transaction_to_abort = deadlock[0]
-            
-            logger.warning(f"Deadlock detected, aborting transaction {transaction_to_abort}")
-            
-            # Abort transaction (in real implementation, would notify transaction manager)
-            # For now, just release all locks
-            self.lock_manager.release_all_locks(transaction_to_abort)
-            
-        except Exception as e:
-            logger.error(f"Error resolving deadlock: {e}")
 
-class MVCCManager:
-    """Multi-Version Concurrency Control manager."""
-    
-    def __init__(self, config: IsolationConfig):
-        """Initialize MVCC manager."""
-        self.config = config
-        self.version_counter = 0
-        self.data_versions: Dict[str, Dict[int, Any]] = defaultdict(dict)
-        self.transaction_snapshots: Dict[str, int] = {}
-        self.mvcc_mutex = threading.RLock()
-        
-        logger.info("Initialized MVCC manager")
-    
-    def create_snapshot(self, transaction_id: str) -> int:
-        """Create snapshot for transaction."""
-        with self.mvcc_mutex:
-            self.version_counter += 1
-            snapshot_version = self.version_counter
-            self.transaction_snapshots[transaction_id] = snapshot_version
-            
-            logger.debug(f"Created snapshot {snapshot_version} for transaction {transaction_id}")
-            return snapshot_version
-    
-    def read_data(self, transaction_id: str, resource_id: str) -> Optional[Any]:
-        """Read data using MVCC."""
-        with self.mvcc_mutex:
-            snapshot_version = self.transaction_snapshots.get(transaction_id)
-            if not snapshot_version:
-                return None
-            
-            # Find the latest version visible to this transaction
-            versions = self.data_versions.get(resource_id, {})
-            
-            for version in sorted(versions.keys(), reverse=True):
-                if version <= snapshot_version:
-                    return versions[version]
-            
-            return None
-    
-    def write_data(self, transaction_id: str, resource_id: str, data: Any) -> None:
-        """Write data using MVCC."""
-        with self.mvcc_mutex:
-            self.version_counter += 1
-            new_version = self.version_counter
-            
-            self.data_versions[resource_id][new_version] = data
-            
-            logger.debug(f"Wrote data version {new_version} for resource {resource_id}")
-    
-    def commit_transaction(self, transaction_id: str) -> None:
-        """Commit transaction and clean up old versions."""
-        with self.mvcc_mutex:
-            if transaction_id in self.transaction_snapshots:
-                del self.transaction_snapshots[transaction_id]
-            
-            # Clean up old versions (simplified)
-            self._cleanup_old_versions()
-            
-            logger.debug(f"Committed transaction {transaction_id}")
-    
-    def abort_transaction(self, transaction_id: str) -> None:
-        """Abort transaction."""
-        with self.mvcc_mutex:
-            if transaction_id in self.transaction_snapshots:
-                del self.transaction_snapshots[transaction_id]
-            
-            logger.debug(f"Aborted transaction {transaction_id}")
-    
-    def _cleanup_old_versions(self) -> None:
-        """Clean up old data versions."""
-        try:
-            # Find the oldest active snapshot
-            oldest_snapshot = min(self.transaction_snapshots.values()) if self.transaction_snapshots else self.version_counter
-            
-            # Remove versions older than the oldest active snapshot
-            for resource_id in list(self.data_versions.keys()):
-                versions = self.data_versions[resource_id]
-                versions_to_remove = [v for v in versions.keys() if v < oldest_snapshot]
-                
-                for version in versions_to_remove:
-                    del versions[version]
-                
-                # Remove empty resource entries
-                if not versions:
-                    del self.data_versions[resource_id]
-            
-        except Exception as e:
-            logger.error(f"Error cleaning up old versions: {e}")
-
-class TransactionManager:
-    """Transaction manager for isolation control."""
-    
-    def __init__(self, config: IsolationConfig):
-        """Initialize transaction manager."""
-        self.config = config
-        self.transactions: Dict[str, Transaction] = {}
-        self.lock_manager = LockManager(config)
-        self.mvcc_manager = MVCCManager(config) if config.enable_mvcc else None
-        self.deadlock_detector = DeadlockDetector(self.lock_manager)
-        self.transaction_mutex = threading.RLock()
-        
-        # Start deadlock detection
-        self.deadlock_detector.start()
-        
-        logger.info("Initialized transaction manager")
-    
-    def start_transaction(self, isolation_level: Optional[IsolationLevel] = None) -> str:
-        """Start a new transaction."""
-        try:
-            with self.transaction_mutex:
-                transaction_id = str(uuid.uuid4())
-                isolation_level = isolation_level or self.config.default_isolation_level
-                
-                transaction = Transaction(
-                    transaction_id=transaction_id,
-                    isolation_level=isolation_level,
-                    status=TransactionStatus.ACTIVE,
-                    started_at=time.time()
-                )
-                
-                # Create snapshot for MVCC
-                if self.mvcc_manager and isolation_level in [IsolationLevel.SNAPSHOT, IsolationLevel.SERIALIZABLE]:
-                    transaction.snapshot_version = self.mvcc_manager.create_snapshot(transaction_id)
-                
-                self.transactions[transaction_id] = transaction
-                
-                logger.debug(f"Started transaction {transaction_id} with isolation level {isolation_level}")
-                return transaction_id
-                
-        except Exception as e:
-            logger.error(f"Error starting transaction: {e}")
-            raise ClientError(f"Failed to start transaction: {e}")
-    
-    def commit_transaction(self, transaction_id: str) -> bool:
-        """Commit a transaction."""
-        try:
-            with self.transaction_mutex:
-                if transaction_id not in self.transactions:
-                    logger.error(f"Transaction {transaction_id} not found")
-                    return False
-                
-                transaction = self.transactions[transaction_id]
-                
-                if transaction.status != TransactionStatus.ACTIVE:
-                    logger.error(f"Transaction {transaction_id} is not active")
-                    return False
-                
-                # Commit MVCC transaction
-                if self.mvcc_manager:
-                    self.mvcc_manager.commit_transaction(transaction_id)
-                
-                # Release all locks
-                self.lock_manager.release_all_locks(transaction_id)
-                
-                # Update transaction status
-                transaction.status = TransactionStatus.COMMITTED
-                transaction.committed_at = time.time()
-                
-                logger.debug(f"Committed transaction {transaction_id}")
-                return True
-                
-        except Exception as e:
-            logger.error(f"Error committing transaction: {e}")
-            return False
-    
-    def abort_transaction(self, transaction_id: str) -> bool:
-        """Abort a transaction."""
-        try:
-            with self.transaction_mutex:
-                if transaction_id not in self.transactions:
-                    logger.error(f"Transaction {transaction_id} not found")
-                    return False
-                
-                transaction = self.transactions[transaction_id]
-                
-                # Abort MVCC transaction
-                if self.mvcc_manager:
-                    self.mvcc_manager.abort_transaction(transaction_id)
-                
-                # Release all locks
-                self.lock_manager.release_all_locks(transaction_id)
-                
-                # Update transaction status
-                transaction.status = TransactionStatus.ABORTED
-                transaction.aborted_at = time.time()
-                
-                logger.debug(f"Aborted transaction {transaction_id}")
-                return True
-                
-        except Exception as e:
-            logger.error(f"Error aborting transaction: {e}")
-            return False
-    
-    def read_data(self, transaction_id: str, resource_id: str) -> Optional[Any]:
-        """Read data within a transaction."""
-        try:
-            with self.transaction_mutex:
-                if transaction_id not in self.transactions:
-                    logger.error(f"Transaction {transaction_id} not found")
-                    return None
-                
-                transaction = self.transactions[transaction_id]
-                
-                if transaction.status != TransactionStatus.ACTIVE:
-                    logger.error(f"Transaction {transaction_id} is not active")
-                    return None
-                
-                # Add to read set
-                transaction.read_set.add(resource_id)
-                
-                # Use MVCC if available
-                if self.mvcc_manager and transaction.isolation_level in [IsolationLevel.SNAPSHOT, IsolationLevel.SERIALIZABLE]:
-                    return self.mvcc_manager.read_data(transaction_id, resource_id)
-                
-                # Otherwise, use locking
-                if transaction.isolation_level in [IsolationLevel.READ_COMMITTED, IsolationLevel.REPEATABLE_READ]:
-                    # Acquire shared lock
-                    self.lock_manager.acquire_lock(transaction_id, resource_id, LockType.SHARED)
-                
-                # Simulate data read
-                return {"data": f"data_for_{resource_id}", "version": transaction.snapshot_version}
-                
-        except Exception as e:
-            logger.error(f"Error reading data: {e}")
-            return None
-    
-    def write_data(self, transaction_id: str, resource_id: str, data: Any) -> bool:
-        """Write data within a transaction."""
-        try:
-            with self.transaction_mutex:
-                if transaction_id not in self.transactions:
-                    logger.error(f"Transaction {transaction_id} not found")
-                    return False
-                
-                transaction = self.transactions[transaction_id]
-                
-                if transaction.status != TransactionStatus.ACTIVE:
-                    logger.error(f"Transaction {transaction_id} is not active")
-                    return False
-                
-                # Add to write set
-                transaction.write_set.add(resource_id)
-                
-                # Use MVCC if available
-                if self.mvcc_manager:
-                    self.mvcc_manager.write_data(transaction_id, resource_id, data)
-                else:
-                    # Acquire exclusive lock
-                    self.lock_manager.acquire_lock(transaction_id, resource_id, LockType.EXCLUSIVE)
-                
-                logger.debug(f"Wrote data for resource {resource_id} in transaction {transaction_id}")
-                return True
-                
-        except Exception as e:
-            logger.error(f"Error writing data: {e}")
-            return False
-    
-    def get_transaction_info(self, transaction_id: str) -> Optional[Transaction]:
-        """Get transaction information."""
-        return self.transactions.get(transaction_id)
-    
-    def cleanup_old_transactions(self) -> None:
-        """Clean up old transactions."""
-        try:
-            with self.transaction_mutex:
-                current_time = time.time()
-                cutoff_time = current_time - self.config.max_transaction_age
-                
-                transactions_to_remove = []
-                for transaction_id, transaction in self.transactions.items():
-                    if transaction.started_at < cutoff_time:
-                        transactions_to_remove.append(transaction_id)
-                
-                for transaction_id in transactions_to_remove:
-                    # Abort old transaction
-                    self.abort_transaction(transaction_id)
-                    del self.transactions[transaction_id]
-                
-                if transactions_to_remove:
-                    logger.info(f"Cleaned up {len(transactions_to_remove)} old transactions")
-                
-        except Exception as e:
-            logger.error(f"Error cleaning up old transactions: {e}")
-    
-    def shutdown(self) -> None:
-        """Shutdown transaction manager."""
-        self.deadlock_detector.stop()
-        logger.info("Transaction manager shutdown")
 
 class TransactionIsolation:
-    """Transaction isolation manager."""
-    
-    def __init__(self, level: IsolationLevel = IsolationLevel.READ_COMMITTED):
-        """Initialize transaction isolation."""
-        self.level = level
-        self.lock_manager = LockManager()
-        self.mvcc_manager = MVCCManager()
-        logger.info(f"Initialized transaction isolation with level: {level}")
-    
-    def set_isolation_level(self, level: IsolationLevel) -> None:
-        """Set the isolation level."""
-        self.level = level
-        logger.info(f"Changed isolation level to: {level}")
-    
-    def get_isolation_level(self) -> IsolationLevel:
-        """Get the current isolation level."""
-        return self.level
+    """SQLite file-backed transactions, each owning a separate connection.
+
+    Requested isolation levels are retained as labels; SQLite's own snapshot and
+    serializable guarantees govern visibility. No shared-cache dirty reads or
+    custom MVCC are enabled.
+    """
+
+    def __init__(self, backend, config=None):
+        if (
+            not isinstance(backend, SQLiteBackend)
+            or str(backend.config.database_path) == ":memory:"
+        ):
+            raise IsolationError(
+                "Transaction isolation requires a file-backed SQLiteBackend"
+            )
+        self.backend = backend
+        self.config = config or IsolationConfig()
+        self.lock_manager = LockManager(self.config)
+        self._transactions = {}
+        self._connections = {}
+        self._deadlines = {}
+        self._lock = threading.RLock()
+        self._running = False
+        self._stop_event = threading.Event()
+        self._deadlock_detection_thread = None
+
+    def begin_transaction(self, isolation_level=None, timeout=None):
+        level = IsolationLevel(isolation_level or self.config.default_isolation_level)
+        timeout = self.config.lock_timeout if timeout is None else timeout
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise TransactionTimeoutError(
+                "Transaction timeout must be finite and positive"
+            )
+        with self._lock:
+            if len(self._transactions) >= self.config.max_concurrent_transactions:
+                raise IsolationError("Transaction limit reached")
+            with self.backend._lock:
+                base = self.backend._require_connection()
+                if base.in_transaction:
+                    raise IsolationError(
+                        "The supplied backend has an active caller transaction"
+                    )
+            config = replace(
+                self.backend.config,
+                database_path=str(Path(self.backend.config.database_path).resolve()),
+            )
+            owned = SQLiteBackend(config)
+            try:
+                owned._connection = sqlite3.connect(
+                    Path(config.database_path).as_uri() + "?mode=rw",
+                    uri=True,
+                    isolation_level=None,
+                    timeout=min(timeout, config.connection_timeout),
+                    check_same_thread=False,
+                )
+                owned._connection.execute("PRAGMA foreign_keys=ON")
+                owned._connection.execute("PRAGMA read_uncommitted=OFF")
+                owned._connection.execute("BEGIN DEFERRED")
+            except Exception as error:
+                owned.disconnect()
+                raise IsolationError(f"Cannot begin transaction: {error}") from error
+            identifier = uuid.uuid4().hex
+            self._transactions[identifier] = Transaction(
+                identifier, TransactionState.ACTIVE, level, time.time(), timeout
+            )
+            self._connections[identifier] = owned
+            self._deadlines[identifier] = time.monotonic() + min(
+                timeout, self.config.max_transaction_age
+            )
+            return identifier
+
+    def _require(self, identifier):
+        if identifier not in self._transactions:
+            raise IsolationError("Transaction does not exist")
+        if time.monotonic() >= self._deadlines[identifier]:
+            self._finish(identifier, False)
+            raise TransactionTimeoutError(
+                "Transaction deadline exceeded; changes rolled back"
+            )
+        return self._transactions[identifier]
+
+    def _finish(self, identifier, commit):
+        transaction = self._transactions[identifier]
+        owned = self._connections[identifier]
+        connection = owned._require_connection()
+        try:
+            connection.set_authorizer(None)
+            connection.set_progress_handler(None, 0)
+            if commit:
+                connection.execute("PRAGMA busy_timeout=0")
+                connection.commit()
+                transaction.state = TransactionState.COMMITTED
+            else:
+                connection.rollback()
+                transaction.state = TransactionState.ABORTED
+        except sqlite3.Error as error:
+            connection.rollback()
+            transaction.state = TransactionState.ABORTED
+            raise TransactionConflictError(
+                f"Transaction commit failed and was rolled back: {error}"
+            ) from error
+        finally:
+            owned.disconnect()
+            self._connections.pop(identifier, None)
+            self._transactions.pop(identifier, None)
+            self._deadlines.pop(identifier, None)
+            self.lock_manager.release_all_locks(identifier)
+            self.backend.clear_cache()
+
+    def commit_transaction(self, identifier):
+        with self._lock:
+            self._require(identifier)
+            self._finish(identifier, True)
+
+    def abort_transaction(self, identifier):
+        with self._lock:
+            if identifier not in self._transactions:
+                raise IsolationError("Transaction does not exist")
+            self._finish(identifier, False)
+
+    def _query(self, identifier, resource, query, params, write):
+        with self._lock:
+            transaction = self._require(identifier)
+            remaining = self._deadlines[identifier] - time.monotonic()
+            lock_type = LockType.EXCLUSIVE if write else LockType.SHARED
+            if not self.lock_manager.acquire_lock(
+                identifier,
+                resource,
+                lock_type,
+                LockMode.WRITE if write else LockMode.READ,
+                timeout=remaining,
+            ):
+                transaction.state = TransactionState.WAITING
+                raise TransactionConflictError(
+                    "Resource lock is waiting; retry or abort the transaction"
+                )
+            transaction.state = TransactionState.ACTIVE
+            owned = self._connections[identifier]
+            connection = owned._require_connection()
+            connection.execute("PRAGMA busy_timeout=0")
+            connection.execute("PRAGMA query_only=" + ("OFF" if write else "ON"))
+
+            def authorize(action, *args):
+                if action in (
+                    sqlite3.SQLITE_TRANSACTION,
+                    sqlite3.SQLITE_SAVEPOINT,
+                    sqlite3.SQLITE_ATTACH,
+                    sqlite3.SQLITE_DETACH,
+                    sqlite3.SQLITE_PRAGMA,
+                ):
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            connection.set_authorizer(authorize)
+            connection.set_progress_handler(
+                lambda: int(time.monotonic() >= self._deadlines[identifier]), 1000
+            )
+            try:
+                result = owned.execute_query(query, params)
+                if time.monotonic() >= self._deadlines[identifier]:
+                    raise TransactionTimeoutError("Transaction deadline exceeded")
+                (transaction.write_set if write else transaction.read_set).add(resource)
+                transaction.locks = {
+                    lock.lock_id: lock
+                    for lock in self.lock_manager.get_locks_for_transaction(identifier)
+                }
+                return result
+            except BaseException as error:
+                expired = time.monotonic() >= self._deadlines[identifier]
+                self._finish(identifier, False)
+                if not isinstance(error, Exception):
+                    raise
+                cause = error.__cause__ or error
+                busy = (getattr(cause, "sqlite_errorcode", 0) & 255) in (
+                    sqlite3.SQLITE_BUSY,
+                    sqlite3.SQLITE_LOCKED,
+                )
+                kind = (
+                    TransactionTimeoutError
+                    if expired
+                    else TransactionConflictError
+                    if busy
+                    else IsolationError
+                )
+                raise kind(
+                    f"Transaction query failed and was rolled back: {error}"
+                ) from error
+            finally:
+                if identifier in self._connections:
+                    connection.set_authorizer(None)
+                    connection.set_progress_handler(None, 0)
+                    connection.execute("PRAGMA query_only=OFF")
+
+    def read_with_isolation(self, identifier, resource, query, params=None):
+        return self._query(identifier, resource, query, params, False)
+
+    def write_with_isolation(self, identifier, resource, query, params=None):
+        return self._query(identifier, resource, query, params, True)
+
+    def get_transaction_info(self, identifier):
+        with self._lock:
+            transaction = self._transactions.get(identifier)
+            return _copy_transaction(transaction) if transaction else None
+
+    def get_active_transactions(self):
+        with self._lock:
+            return [
+                _copy_transaction(transaction)
+                for transaction in self._transactions.values()
+            ]
+
+    def get_lock_info(self):
+        return self.lock_manager.snapshot()
+
+    def _resolve_deadlock(self, deadlock):
+        with self._lock:
+            candidates = [
+                self._transactions[identifier]
+                for identifier in deadlock.cycle
+                if identifier in self._transactions
+            ]
+            if candidates:
+                victim = max(
+                    candidates,
+                    key=lambda transaction: (
+                        transaction.started_at,
+                        transaction.transaction_id,
+                    ),
+                )
+                self._finish(victim.transaction_id, False)
+
+    def start_deadlock_detection(self):
+        with self._lock:
+            if self._running:
+                return
+            self._running = True
+            self._stop_event.clear()
+            reference, event, interval = (
+                weakref.ref(self),
+                self._stop_event,
+                self.config.deadlock_detection_interval,
+            )
+
+            def detect():
+                while not event.wait(interval):
+                    manager = reference()
+                    if manager is None:
+                        break
+                    with manager._lock:
+                        for identifier in list(manager._transactions):
+                            if time.monotonic() >= manager._deadlines[identifier]:
+                                manager._finish(identifier, False)
+                        deadlock = manager.lock_manager.detect_deadlock(
+                            manager._transactions
+                        )
+                        if deadlock:
+                            manager._resolve_deadlock(deadlock)
+                    del manager
+
+            self._deadlock_detection_thread = threading.Thread(
+                target=detect, daemon=True
+            )
+            self._deadlock_detection_thread.start()
+
+    def stop_deadlock_detection(self):
+        self._running = False
+        self._stop_event.set()
+        thread = self._deadlock_detection_thread
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout=2)
+
+    def shutdown(self):
+        self.stop_deadlock_detection()
+        with self._lock:
+            for identifier in list(self._transactions):
+                self._finish(identifier, False)
+
+    def __enter__(self):
+        self.start_deadlock_detection()
+        return self
+
+    def __exit__(self, *_):
+        self.shutdown()
+
 
 __all__ = [
-    "TransactionManager",
-    "LockManager",
-    "MVCCManager",
-    "DeadlockDetector",
-    "Transaction",
-    "Lock",
-    "IsolationConfig",
+    "IsolationError",
+    "DeadlockError",
+    "TransactionConflictError",
+    "TransactionTimeoutError",
     "IsolationLevel",
+    "IsolationConfig",
+    "TransactionState",
+    "TransactionStatus",
     "LockType",
     "LockMode",
-    "TransactionStatus",
+    "Lock",
+    "Transaction",
+    "DeadlockInfo",
+    "LockManager",
     "TransactionIsolation",
 ]

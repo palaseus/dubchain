@@ -10,6 +10,8 @@ This module provides reinforcement learning-based routing optimization including
 - Policy gradient methods for continuous action spaces
 """
 
+from __future__ import annotations
+
 import asyncio
 import numpy as np
 import pandas as pd
@@ -255,10 +257,12 @@ class RoutingEnvironment:
         return state.current_node == state.destination_node
 
 
-class QNetwork(nn.Module):
+class QNetwork(nn.Module if TORCH_AVAILABLE else object):
     """Q-Network for Q-Learning."""
     
     def __init__(self, state_dim: int, action_dim: int, hidden_dim: int = 128):
+        if not TORCH_AVAILABLE:
+            raise ImportError("Install the neural ML dependencies to use QNetwork")
         super(QNetwork, self).__init__()
         self.state_dim = state_dim
         self.action_dim = action_dim
@@ -297,10 +301,12 @@ class QNetwork(nn.Module):
         return q_values
 
 
-class PolicyNetwork(nn.Module):
+class PolicyNetwork(nn.Module if TORCH_AVAILABLE else object):
     """Policy network for PPO."""
     
     def __init__(self, state_dim: int, action_dim: int, hidden_dim: int = 128):
+        if not TORCH_AVAILABLE:
+            raise ImportError("Install the neural ML dependencies to use PolicyNetwork")
         super(PolicyNetwork, self).__init__()
         self.state_dim = state_dim
         self.action_dim = action_dim
@@ -320,10 +326,12 @@ class PolicyNetwork(nn.Module):
         return self.network(state)
 
 
-class ValueNetwork(nn.Module):
+class ValueNetwork(nn.Module if TORCH_AVAILABLE else object):
     """Value network for PPO."""
     
     def __init__(self, state_dim: int, hidden_dim: int = 128):
+        if not TORCH_AVAILABLE:
+            raise ImportError("Install the neural ML dependencies to use ValueNetwork")
         super(ValueNetwork, self).__init__()
         self.state_dim = state_dim
         self.hidden_dim = hidden_dim

@@ -7,6 +7,8 @@ including parallel signature verification and batch operations.
 
 import threading
 import time
+
+from ..crypto.verification import verify_signature_bytes
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -108,13 +110,10 @@ class CUDAConsensusAccelerator:
     def _verify_signatures_cpu(
         self, signatures: List[bytes], public_keys: List[bytes], messages: List[bytes]
     ) -> List[bool]:
-        """Verify signatures using CPU."""
-        results = []
-        for signature, public_key, message in zip(signatures, public_keys, messages):
-            # Simple signature verification (placeholder)
-            result = len(signature) == 64 and len(public_key) == 33 and len(message) > 0
-            results.append(result)
-        return results
+        return [
+            verify_signature_bytes(message, signature, public_key)
+            for signature, public_key, message in zip(signatures, public_keys, messages)
+        ]
 
     def validate_blocks_batch(
         self, blocks: List[Dict[str, Any]]

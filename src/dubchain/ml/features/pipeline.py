@@ -10,6 +10,8 @@ This module provides comprehensive feature engineering for blockchain data inclu
 - Feature selection and dimensionality reduction
 """
 
+from __future__ import annotations
+
 import asyncio
 import numpy as np
 import pandas as pd

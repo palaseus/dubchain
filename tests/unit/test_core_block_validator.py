@@ -267,8 +267,9 @@ class TestBlockValidator:
 
         result = validator.validate_block(block, genesis_block)
 
-        # Should be valid but with warning
-        assert result.is_valid is True
+        # A timestamp before the parent cannot extend this chain.
+        assert result.is_valid is False
+        assert ValidationError.INVALID_TIMESTAMP in result.errors
         assert any("2 hours old" in warning for warning in result.warnings)
 
     def test_validate_invalid_difficulty(

@@ -276,8 +276,8 @@ class TestConnectionPool:
 
         # Add same peer again
         await connection_pool.add_peer(mock_peer_info)
-        # Note: The current implementation allows duplicates, so we check for 2
-        assert len(connection_pool.connection_queue) == 2
+        # A repeated identity must not consume another queue slot.
+        assert len(connection_pool.connection_queue) == 1
 
     @pytest.mark.asyncio
     async def test_remove_peer(self, connection_pool, mock_peer_info):
@@ -624,6 +624,7 @@ class TestConnectionManager:
         with patch("dubchain.network.connection_manager.Peer") as mock_peer_class:
             mock_peer = Mock()
             mock_peer.connect = AsyncMock(return_value=False)
+            mock_peer.disconnect = AsyncMock()
             mock_peer.add_connection_callback = Mock()
             mock_peer.add_disconnection_callback = Mock()
             mock_peer_class.return_value = mock_peer
@@ -843,9 +844,18 @@ class TestConnectionManager:
         """Test maintaining connections by adding more."""
         # Mock available peers
         available_peers = [
-            PeerInfo("peer1", Mock(), "192.168.1.1", 8080, ConnectionType.OUTBOUND),
-            PeerInfo("peer2", Mock(), "192.168.1.2", 8080, ConnectionType.OUTBOUND),
-            PeerInfo("peer3", Mock(), "192.168.1.3", 8080, ConnectionType.OUTBOUND),
+            PeerInfo(
+                peer_id="peer1", public_key=Mock(), address="192.168.1.1",
+                port=8080, connection_type=ConnectionType.OUTBOUND,
+            ),
+            PeerInfo(
+                peer_id="peer2", public_key=Mock(), address="192.168.1.2",
+                port=8080, connection_type=ConnectionType.OUTBOUND,
+            ),
+            PeerInfo(
+                peer_id="peer3", public_key=Mock(), address="192.168.1.3",
+                port=8080, connection_type=ConnectionType.OUTBOUND,
+            ),
         ]
 
         # Mock connect_to_peer

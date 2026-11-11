@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
-from dubchain.storage.database import DatabaseBackend
+from dubchain.storage.database import DatabaseBackend, DatabaseConfig, SQLiteBackend
 from dubchain.storage.migrations import (
     Migration,
     MigrationConflictError,
@@ -164,6 +164,7 @@ class TestMigration:
             timeout=600,
             up_function=up_func,
             down_function=down_func,
+            callback_revision="test-v1",
             validate_up=validate_func,
             validate_down=validate_func,
             author="Test Author",
@@ -388,14 +389,16 @@ class TestMigrationExecutor:
     @pytest.fixture
     def mock_backend(self):
         """Fixture for mock backend."""
-        backend = Mock()
-        backend.execute_query = Mock(return_value="result")
-        return backend
+        with SQLiteBackend(DatabaseConfig(database_path=":memory:")) as backend:
+            backend.execute_query = Mock(wraps=backend.execute_query)
+            yield backend
 
     @pytest.fixture
     def migration_executor(self, mock_backend):
         """Fixture for migration executor."""
-        return MigrationExecutor(mock_backend)
+        executor = MigrationExecutor(mock_backend)
+        mock_backend.execute_query.reset_mock()
+        return executor
 
     def test_migration_executor_creation(self, migration_executor, mock_backend):
         """Test creating migration executor."""
@@ -438,6 +441,7 @@ class TestMigrationExecutor:
             up_sql="CREATE TABLE test (id INTEGER);",
             down_sql="DROP TABLE test;",
             up_function=up_func,
+            callback_revision="test-v1",
         )
 
         record = migration_executor.execute_migration(migration)
@@ -460,6 +464,7 @@ class TestMigrationExecutor:
             up_sql="CREATE TABLE test (id INTEGER);",
             down_sql="DROP TABLE test;",
             validate_up=validate_func,
+            callback_revision="test-v1",
         )
 
         record = migration_executor.execute_migration(migration)
@@ -481,6 +486,7 @@ class TestMigrationExecutor:
             up_sql="CREATE TABLE test (id INTEGER);",
             down_sql="DROP TABLE test;",
             validate_up=validate_func,
+            callback_revision="test-v1",
         )
 
         with pytest.raises(MigrationError):
@@ -523,6 +529,8 @@ class TestMigrationExecutor:
             rollback_safe=True,
         )
 
+        migration_executor.execute_migration(migration)
+        mock_backend.execute_query.reset_mock()
         record = migration_executor.rollback_migration(migration)
 
         assert record.version == "1.0.0"
@@ -561,9 +569,12 @@ class TestMigrationExecutor:
             up_sql="CREATE TABLE test (id INTEGER);",
             down_sql="DROP TABLE test;",
             down_function=down_func,
+            callback_revision="test-v1",
             rollback_safe=True,
         )
 
+        migration_executor.execute_migration(migration)
+        mock_backend.execute_query.reset_mock()
         record = migration_executor.rollback_migration(migration)
 
         assert record.status == MigrationStatus.ROLLED_BACK
@@ -582,9 +593,12 @@ class TestMigrationExecutor:
             up_sql="CREATE TABLE test (id INTEGER);",
             down_sql="DROP TABLE test;",
             validate_down=validate_func,
+            callback_revision="test-v1",
             rollback_safe=True,
         )
 
+        migration_executor.execute_migration(migration)
+        mock_backend.execute_query.reset_mock()
         record = migration_executor.rollback_migration(migration)
 
         assert record.status == MigrationStatus.ROLLED_BACK
@@ -604,6 +618,7 @@ class TestMigrationExecutor:
             up_sql="CREATE TABLE test (id INTEGER);",
             down_sql="DROP TABLE test;",
             validate_down=validate_func,
+            callback_revision="test-v1",
             rollback_safe=True,
         )
 
@@ -617,9 +632,9 @@ class TestMigrationManager:
     @pytest.fixture
     def mock_backend(self):
         """Fixture for mock backend."""
-        backend = Mock()
-        backend.execute_query = Mock(return_value="result")
-        return backend
+        with SQLiteBackend(DatabaseConfig(database_path=":memory:")) as backend:
+            backend.execute_query = Mock(wraps=backend.execute_query)
+            yield backend
 
     @pytest.fixture
     def temp_dir(self):
@@ -671,13 +686,9 @@ class TestMigrationManager:
         # Create first migration
         migration_manager.create_migration("1.0.0", "test1")
 
-        # Try to create second migration with same version (should overwrite the file)
-        # The current implementation doesn't check for conflicts, it just overwrites
-        file_path = migration_manager.create_migration("1.0.0", "test2")
-
-        # Check that the file was created
-        assert file_path.exists()
-        assert file_path.name == "1.0.0_test2.py"
+        with pytest.raises(MigrationConflictError):
+            migration_manager.create_migration("1.0.0", "test2")
+        assert len(list(migration_manager.migrations_dir.glob("*.py"))) == 1
 
     def test_get_pending_migrations(self, migration_manager):
         """Test getting pending migrations."""

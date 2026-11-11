@@ -11,6 +11,8 @@ This module provides performance optimizations for cryptographic operations incl
 
 import asyncio
 import hashlib
+
+from .verification import hash_bytes, verify_signature_bytes
 import threading
 import time
 import weakref
@@ -28,6 +30,7 @@ except ImportError:
 try:
     import cryptography.hazmat.primitives.asymmetric.ed25519 as ed25519
     import cryptography.hazmat.primitives.hashes as hashes
+    from cryptography.hazmat.primitives import serialization
 
     CRYPTOGRAPHY_AVAILABLE = True
 except ImportError:
@@ -203,159 +206,28 @@ class OptimizedCrypto:
     def _verify_signature_baseline(
         self, message: bytes, signature: bytes, public_key: bytes, algorithm: str
     ) -> bool:
-        """Baseline signature verification without optimizations."""
         self.metrics["total_verifications"] += 1
-
-        try:
-            if algorithm == "secp256k1":
-                if SECP256K1_AVAILABLE:
-                    pubkey = secp256k1.PublicKey(public_key)
-                    return pubkey.ecdsa_verify(message, signature)
-                else:
-                    # Fallback to basic verification
-                    return self._basic_ecdsa_verify(message, signature, public_key)
-            elif algorithm == "ed25519":
-                if CRYPTOGRAPHY_AVAILABLE:
-                    pubkey = ed25519.Ed25519PublicKey.from_public_bytes(public_key)
-                    pubkey.verify(signature, message)
-                    return True
-                else:
-                    return False
-            else:
-                return False
-        except Exception:
-            return False
+        return verify_signature_bytes(message, signature, public_key, algorithm)
 
     def _verify_signature_optimized(
         self, message: bytes, signature: bytes, public_key: bytes, algorithm: str
     ) -> bool:
-        """Optimized signature verification."""
-        try:
-            if algorithm == "secp256k1":
-                if self.hardware_acceleration_available and SECP256K1_AVAILABLE:
-                    # Use hardware acceleration
-                    pubkey = secp256k1.PublicKey(public_key)
-                    result = pubkey.ecdsa_verify(message, signature)
-                    self.metrics["hardware_accelerated"] += 1
-                    return result
-                else:
-                    # Use optimized software verification
-                    return self._optimized_ecdsa_verify(message, signature, public_key)
-            elif algorithm == "ed25519":
-                if CRYPTOGRAPHY_AVAILABLE:
-                    pubkey = ed25519.Ed25519PublicKey.from_public_bytes(public_key)
-                    pubkey.verify(signature, message)
-                    return True
-                else:
-                    return False
-            else:
-                return False
-        except Exception:
-            return False
+        return verify_signature_bytes(message, signature, public_key, algorithm)
 
     def _optimized_ecdsa_verify(
         self, message: bytes, signature: bytes, public_key: bytes
     ) -> bool:
-        """Optimized ECDSA verification."""
-        # Simplified optimized verification
-        # In a real implementation, this would use optimized algorithms
-        try:
-            # Basic verification logic
-            message_hash = hashlib.sha256(message).digest()
-            return len(signature) == 64 and len(public_key) == 33
-        except Exception:
-            return False
+        return verify_signature_bytes(message, signature, public_key)
 
     def _basic_ecdsa_verify(
         self, message: bytes, signature: bytes, public_key: bytes
     ) -> bool:
-        """Basic ECDSA verification fallback."""
-        try:
-            # Very basic verification
-            return len(signature) == 64 and len(public_key) == 33 and len(message) > 0
-        except Exception:
-            return False
+        return verify_signature_bytes(message, signature, public_key)
 
     def _verify_single_signature(
         self, signature: bytes, public_key: bytes, message_hash: bytes
     ) -> bool:
-        """
-        Verify a single signature with full ECDSA implementation.
-        
-        Implements complete ECDSA signature verification including:
-        1. Parsing signature components (r, s)
-        2. Validating signature format
-        3. Computing signature verification
-        4. Comparing with provided public key
-        """
-        try:
-            # Validate input lengths
-            if len(signature) != 64:
-                return False
-            if len(public_key) != 33 and len(public_key) != 65:
-                return False
-            if len(message_hash) != 32:
-                return False
-            
-            # Parse signature components (r, s)
-            r = int.from_bytes(signature[:32], 'big')
-            s = int.from_bytes(signature[32:], 'big')
-            
-            # Validate signature components
-            if r == 0 or s == 0:
-                return False
-            
-            # Use secp256k1 library for verification if available
-            if SECP256K1_AVAILABLE:
-                try:
-                    pubkey = secp256k1.PublicKey(public_key)
-                    return pubkey.ecdsa_verify(message_hash, signature)
-                except Exception:
-                    pass
-            
-            # Fallback to cryptography library
-            if CRYPTOGRAPHY_AVAILABLE:
-                try:
-                    from cryptography.hazmat.primitives.asymmetric import ec
-                    from cryptography.hazmat.primitives import hashes
-                    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
-                    
-                    # Decode signature
-                    r_int, s_int = decode_dss_signature(signature)
-                    
-                    # Create public key object
-                    if len(public_key) == 33:
-                        # Compressed public key
-                        pubkey = ec.EllipticCurvePublicKey.from_encoded_point(
-                            ec.SECP256K1(), public_key
-                        )
-                    else:
-                        # Uncompressed public key
-                        pubkey = ec.EllipticCurvePublicKey.from_encoded_point(
-                            ec.SECP256K1(), public_key
-                        )
-                    
-                    # Verify signature
-                    pubkey.verify(signature, message_hash, ec.ECDSA(hashes.SHA256()))
-                    return True
-                    
-                except Exception:
-                    pass
-            
-            # Basic validation fallback
-            # Check that signature components are within valid range
-            secp256k1_order = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
-            if r >= secp256k1_order or s >= secp256k1_order:
-                return False
-            
-            # Additional basic checks
-            return (r > 0 and s > 0 and 
-                    len(signature) == 64 and 
-                    len(public_key) in [33, 65] and 
-                    len(message_hash) == 32)
-                    
-        except Exception:
-            return False
+        return verify_signature_bytes(message_hash, signature, public_key)
 
     def _create_cache_key(
         self, message: bytes, signature: bytes, public_key: bytes, algorithm: str
@@ -413,95 +285,24 @@ class OptimizedCrypto:
     def verify_signatures_batch(
         self, verifications: List[Tuple[bytes, bytes, bytes, str]]
     ) -> List[bool]:
-        """
-        Verify multiple signatures in batch with vectorization.
-
-        Args:
-            verifications: List of (message, signature, public_key, algorithm) tuples
-
-        Returns:
-            List of verification results
-        """
-        if not self.optimization_manager.is_optimization_enabled(
-            "crypto_vectorized_operations"
-        ):
-            # Fallback to parallel verification
-            return asyncio.run(self.verify_signatures_parallel(verifications))
-
-        # Vectorized batch processing
-        if NUMPY_AVAILABLE and len(verifications) > 10:
-            return self._vectorized_verification(verifications)
-        else:
-            # Use parallel processing for smaller batches
-            return asyncio.run(self.verify_signatures_parallel(verifications))
+        """Verify in input order, including calls made from an active event loop."""
+        return self._vectorized_verification(verifications)
 
     def _vectorized_verification(
         self, verifications: List[Tuple[bytes, bytes, bytes, str]]
     ) -> List[bool]:
-        """Vectorized signature verification."""
-        results = []
-
-        # Group by algorithm for vectorization
-        algorithm_groups = {}
-        for i, (message, signature, public_key, algorithm) in enumerate(verifications):
-            if algorithm not in algorithm_groups:
-                algorithm_groups[algorithm] = []
-            algorithm_groups[algorithm].append((i, message, signature, public_key))
-
-        # Process each algorithm group
-        for algorithm, group in algorithm_groups.items():
-            if algorithm == "secp256k1" and len(group) > 5:
-                # Vectorized secp256k1 verification
-                group_results = self._vectorized_secp256k1_verification(group)
-                results.extend(group_results)
-                self.metrics["vectorized_operations"] += len(group)
-            else:
-                # Fallback to individual verification
-                for i, message, signature, public_key in group:
-                    result = self.verify_signature(
-                        message, signature, public_key, algorithm
-                    )
-                    results.append(result)
-
-        return results
+        """Keep each result aligned with the corresponding message and key."""
+        return [self.verify_signature(message, signature, key, algorithm)
+                for message, signature, key, algorithm in verifications]
 
     def _vectorized_secp256k1_verification(
         self, group: List[Tuple[int, bytes, bytes, bytes]]
     ) -> List[bool]:
-        """Vectorized secp256k1 verification."""
-        results = [False] * len(group)
-
-        if not SECP256K1_AVAILABLE:
-            return results
-
-        try:
-            # Batch process with secp256k1
-            for i, (_, message, signature, public_key) in enumerate(group):
-                try:
-                    pubkey = secp256k1.PublicKey(public_key)
-                    result = pubkey.ecdsa_verify(message, signature)
-                    results[i] = result
-                except Exception:
-                    results[i] = False
-        except Exception:
-            # Fallback to individual verification
-            for i, (_, message, signature, public_key) in enumerate(group):
-                results[i] = self.verify_signature(
-                    message, signature, public_key, "secp256k1"
-                )
-
-        return results
+        return [self.verify_signature(message, signature, key, "secp256k1")
+                for _, message, signature, key in group]
 
     def hash_data(self, data: bytes, algorithm: str = "sha256") -> bytes:
-        """Hash data with optimization."""
-        if algorithm == "sha256":
-            return hashlib.sha256(data).digest()
-        elif algorithm == "sha3_256":
-            return hashlib.sha3_256(data).digest()
-        elif algorithm == "blake2b":
-            return hashlib.blake2b(data).digest()
-        else:
-            return hashlib.sha256(data).digest()
+        return hash_bytes(data, algorithm)
 
     def hash_data_batch(
         self, data_list: List[bytes], algorithm: str = "sha256"
@@ -536,11 +337,10 @@ class OptimizedCrypto:
                 return private_key.private_key, public_key
             else:
                 # Fallback key generation
-                import secrets
+                from .signatures import PrivateKey
 
-                private_key = secrets.token_bytes(32)
-                public_key = b"\x02" + secrets.token_bytes(32)  # Compressed format
-                return private_key, public_key
+                private_key = PrivateKey.generate()
+                return private_key.to_bytes(), private_key.get_public_key().to_bytes()
         elif algorithm == "ed25519":
             if CRYPTOGRAPHY_AVAILABLE:
                 private_key = ed25519.Ed25519PrivateKey.generate()
@@ -568,94 +368,44 @@ class OptimizedCrypto:
     def aggregate_signatures(
         self, signatures: List[bytes], public_keys: List[bytes], message_hash: bytes
     ) -> AggregatedSignature:
+        """Verify an ECDSA batch while retaining all original signatures.
+
+        This is batch verification, not a compact cryptographic aggregate.
         """
-        Aggregate multiple signatures for efficient verification.
+        return self._verify_signatures_sequential(signatures, public_keys, message_hash)
 
-        Args:
-            signatures: List of signatures
-            public_keys: List of corresponding public keys
-            message_hash: Hash of the message
-
-        Returns:
-            Aggregated signature result
-        """
-        if not self.optimization_manager.is_optimization_enabled(
-            "batching_signature_aggregation"
-        ):
-            return self._verify_signatures_sequential(
-                signatures, public_keys, message_hash
-            )
-
-        start_time = time.time()
-
-        # Create aggregated signature
-        aggregated = AggregatedSignature(
-            signatures=signatures, public_keys=public_keys, message_hash=message_hash
+    def _verify_signatures_sequential(self, signatures, public_keys, message_hash):
+        result = AggregatedSignature(
+            signatures=list(signatures), public_keys=list(public_keys), message_hash=message_hash,
         )
-
-        # Perform signature aggregation
-        aggregated.aggregated_signature = self._combine_signatures(signatures)
-        aggregated.verification_result = self._verify_aggregated_signature(aggregated)
-
-        processing_time = time.time() - start_time
-        self._update_verification_metrics(processing_time)
-
-        return aggregated
+        result.aggregated_signature = self._combine_signatures(result.signatures)
+        result.verification_result = self._verify_aggregated_signature(result)
+        return result
 
     def _combine_signatures(self, signatures: List[bytes]) -> bytes:
-        """Combine multiple signatures into one."""
-        # Simple signature combination (XOR for demonstration)
-        if not signatures:
+        """Encode the full signature batch without lossy XOR combination."""
+        if any(len(signature) != 64 for signature in signatures):
             return b""
-
-        combined = signatures[0]
-        for signature in signatures[1:]:
-            combined = bytes(a ^ b for a, b in zip(combined, signature))
-
-        return combined
+        return b"".join(signatures)
 
     def _verify_aggregated_signature(self, aggregated: AggregatedSignature) -> bool:
-        """Verify an aggregated signature."""
-        # Simple aggregated verification
-        if not aggregated.aggregated_signature:
+        if not aggregated.signatures or len(aggregated.signatures) != len(aggregated.public_keys):
             return False
-
-        # Check that all individual signatures are valid
-        for signature, public_key in zip(aggregated.signatures, aggregated.public_keys):
-            if not self._verify_single_signature(
-                signature, public_key, aggregated.message_hash
-            ):
-                return False
-
-        return True
+        if aggregated.aggregated_signature != self._combine_signatures(aggregated.signatures):
+            return False
+        return all(self._verify_single_signature(signature, key, aggregated.message_hash)
+                   for signature, key in zip(aggregated.signatures, aggregated.public_keys))
 
     def sign_data(
         self, data: bytes, private_key: bytes, algorithm: str = "secp256k1"
     ) -> bytes:
-        """Sign data with optimization."""
-        if algorithm == "secp256k1":
-            if SECP256K1_AVAILABLE:
-                privkey = secp256k1.PrivateKey(private_key)
-                signature = privkey.ecdsa_sign(data)
-                return privkey.ecdsa_serialize(signature)
-            else:
-                # Fallback signing with proper implementation
-                import secrets
-                # Generate a deterministic signature based on data and private key
-                signature_data = hashlib.sha256(data + private_key).digest()
-                return signature_data[:64]  # Return 64-byte signature
-        elif algorithm == "ed25519":
-            if CRYPTOGRAPHY_AVAILABLE:
-                privkey = ed25519.Ed25519PrivateKey.from_private_bytes(private_key)
-                return privkey.sign(data)
-            else:
-                # Fallback signing for Ed25519
-                import secrets
-                # Generate a deterministic signature based on data and private key
-                signature_data = hashlib.sha256(data + private_key).digest()
-                return signature_data[:64]  # Return 64-byte signature
-        else:
-            raise ValueError(f"Unsupported algorithm: {algorithm}")
+        """Sign bytes using the same raw signature format as verification."""
+        if algorithm in {"secp256k1", "ecdsa"}:
+            from .signatures import PrivateKey
+            return PrivateKey.from_bytes(private_key).sign(data).to_bytes()
+        if algorithm == "ed25519":
+            return ed25519.Ed25519PrivateKey.from_private_bytes(private_key).sign(data)
+        raise ValueError(f"Unsupported algorithm: {algorithm}")
 
     def _update_verification_metrics(self, verification_time: float):
         """Update verification performance metrics."""

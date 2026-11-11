@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Union
 
 try:
     from web3 import Web3
-    from web3.middleware import geth_poa_middleware
+    from web3.middleware import ExtraDataToPOAMiddleware as geth_poa_middleware
     WEB3_AVAILABLE = True
 except ImportError:
     WEB3_AVAILABLE = False

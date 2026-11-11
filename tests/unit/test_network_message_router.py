@@ -894,14 +894,14 @@ class TestMessageRouter:
         # Add some peers
         mock_peer1 = Mock(spec=Peer)
         mock_peer1.get_peer_id.return_value = "peer1"
-        # Make send_message fail for some calls
-        mock_peer1.send_message.side_effect = [True, False]  # First call succeeds, second fails
 
         mock_peer2 = Mock(spec=Peer)
         mock_peer2.get_peer_id.return_value = "peer2"
+        mock_peer2.send_message.return_value = True
 
         mock_peer3 = Mock(spec=Peer)
         mock_peer3.get_peer_id.return_value = "peer3"
+        mock_peer3.send_message.return_value = False
 
         message_router.add_peer(mock_peer1)
         message_router.add_peer(mock_peer2)

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Basic GodChain Demo
+Basic DubChain Demo
 
-This script demonstrates the core functionality of GodChain:
+This script demonstrates the core functionality of DubChain:
 - Creating a blockchain
 - Mining blocks
 - Creating and validating transactions
@@ -15,7 +15,7 @@ from dubchain.core.consensus import ConsensusConfig
 
 
 def main():
-    print("🚀 GodChain - Sophisticated Blockchain Demo")
+    print("🚀 DubChain - Sophisticated Blockchain Demo")
     print("=" * 50)
     
     # Create blockchain with custom configuration
@@ -136,7 +136,7 @@ def main():
     print(f"Chain validation: {'✅ Valid' if is_valid else '❌ Invalid'}")
     
     print("\n🎉 Demo completed successfully!")
-    print("\nGodChain features demonstrated:")
+    print("\nDubChain features demonstrated:")
     print("  ✅ Cryptographic signatures (ECDSA)")
     print("  ✅ Hash functions (SHA-256)")
     print("  ✅ Merkle trees")
@@ -144,7 +144,6 @@ def main():
     print("  ✅ UTXO transaction model")
     print("  ✅ Block validation")
     print("  ✅ Difficulty adjustment")
-    print("  ✅ Comprehensive testing (97 tests passing)")
 
 
 if __name__ == "__main__":

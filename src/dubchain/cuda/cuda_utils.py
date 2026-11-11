@@ -5,6 +5,8 @@ This module provides utility functions for CUDA operations throughout
 the entire codebase, ensuring consistent GPU acceleration support.
 """
 
+from __future__ import annotations
+
 import os
 import time
 import threading
@@ -35,7 +37,7 @@ except ImportError:
 _cuda_available: Optional[bool] = None
 _cuda_device: Optional[str] = None
 _cuda_memory_info: Optional[Dict[str, Any]] = None
-_cuda_lock = threading.Lock()
+_cuda_lock = threading.RLock()
 
 
 def cuda_available() -> bool:

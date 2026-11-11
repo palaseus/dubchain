@@ -4,19 +4,25 @@ This module provides the core database functionality including connection manage
 query execution, transaction handling, and data persistence.
 """
 
-import json
 import logging
+import math
+import pickle
 import sqlite3
 import threading
 import time
 from abc import ABC, abstractmethod
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple
 
-from ..crypto.hashing import SHA256Hasher
+from ..cache import (
+    CacheConfig,
+    CacheFullError,
+    CacheMissError,
+    CachePolicy,
+    MemoryCache,
+)
 
 
 class DatabaseError(Exception):
@@ -77,6 +83,30 @@ class DatabaseConfig:
     enable_profiling: bool = False
     slow_query_threshold: float = 1.0  # seconds
     enable_metrics: bool = True
+    query_cache_max_entries: int = 128
+    query_cache_max_bytes: int = 8 * 1024 * 1024
+
+    def __post_init__(self):
+        for name, choices in {
+            "synchronous": {"OFF", "NORMAL", "FULL", "EXTRA"},
+            "journal_mode": {"DELETE", "TRUNCATE", "PERSIST", "MEMORY", "WAL", "OFF"},
+            "temp_store": {"DEFAULT", "FILE", "MEMORY"},
+        }.items():
+            if getattr(self, name) not in choices:
+                raise ValueError(f"Invalid SQLite {name}")
+        for name in (
+            "cache_size",
+            "max_connections",
+            "query_cache_max_entries",
+            "query_cache_max_bytes",
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        if not math.isfinite(self.connection_timeout) or self.connection_timeout <= 0:
+            raise ValueError("Connection timeout must be finite and positive")
+        if not isinstance(self.isolation_level, IsolationLevel):
+            raise ValueError("Invalid isolation level")
 
 
 @dataclass
@@ -146,7 +176,15 @@ class SQLiteBackend(DatabaseBackend):
         self._connection: Optional[sqlite3.Connection] = None
         self._lock = threading.RLock()
         self._stats = DatabaseStats()
-        self._query_cache: Dict[str, QueryResult] = {}
+        self._query_cache = MemoryCache(
+            CacheConfig(
+                policy=CachePolicy(
+                    max_size=config.query_cache_max_entries,
+                    max_memory_bytes=config.query_cache_max_bytes,
+                )
+            )
+        )
+        self._cache_data_version = None
         self._logger = logging.getLogger(__name__)
 
         # Ensure database directory exists
@@ -164,13 +202,11 @@ class SQLiteBackend(DatabaseBackend):
                     self.config.database_path,
                     timeout=self.config.connection_timeout,
                     isolation_level=None,  # We'll handle transactions manually
+                    check_same_thread=False,  # Every operation holds our RLock.
                 )
 
                 # Configure SQLite settings
                 self._configure_sqlite()
-
-                # Enable WAL mode for better concurrency
-                self._connection.execute("PRAGMA journal_mode = WAL")
 
                 # Create tables if they don't exist
                 self._create_tables()
@@ -180,6 +216,9 @@ class SQLiteBackend(DatabaseBackend):
                 )
 
             except sqlite3.Error as e:
+                if self._connection is not None:
+                    self._connection.close()
+                self._connection = None
                 raise ConnectionError(f"Failed to connect to database: {e}")
 
     def disconnect(self) -> None:
@@ -189,6 +228,8 @@ class SQLiteBackend(DatabaseBackend):
                 try:
                     self._connection.close()
                     self._connection = None
+                    self.clear_cache()
+                    self._cache_data_version = None
                     self._logger.info("Disconnected from SQLite database")
                 except sqlite3.Error as e:
                     self._logger.error(f"Error closing database connection: {e}")
@@ -202,6 +243,8 @@ class SQLiteBackend(DatabaseBackend):
             f"PRAGMA cache_size = {self.config.cache_size}",
             f"PRAGMA synchronous = {self.config.synchronous}",
             f"PRAGMA temp_store = {self.config.temp_store}",
+            f"PRAGMA journal_mode = {self.config.journal_mode}",
+            f"PRAGMA read_uncommitted = {int(self.config.isolation_level == IsolationLevel.READ_UNCOMMITTED)}",
             "PRAGMA foreign_keys = ON",
             "PRAGMA optimize",
         ]
@@ -322,126 +365,165 @@ class SQLiteBackend(DatabaseBackend):
 
         self._connection.commit()
 
-    def execute_query(
-        self, query: str, params: Optional[Dict[str, Any]] = None
-    ) -> QueryResult:
-        """Execute a database query."""
+    def _require_connection(self):
         if self._connection is None:
             raise ConnectionError("Database not connected")
+        return self._connection
 
-        start_time = time.time()
+    def _cache_key(self, query, params):
+        if isinstance(params, dict):
+            if not all(isinstance(key, str) for key in params):
+                return None
+            parameters = tuple(sorted(params.items()))
+            values = [value for _, value in parameters]
+        elif params is None:
+            parameters, values = None, []
+        elif isinstance(params, (tuple, list)):
+            parameters, values = tuple(params), params
+        else:
+            return None
+        if any(
+            type(value) not in (str, bytes, int, float, bool, type(None))
+            for value in values
+        ):
+            return None
+        return pickle.dumps((query, parameters), protocol=5).hex()
 
+    def _execute_statement(self, query, params=None):
+        connection = self._require_connection()
+        start = time.perf_counter()
+        cursor = connection.cursor()
         try:
-            # Check cache first
-            cache_key = f"{query}:{hash(str(params)) if params else 'None'}"
-            if cache_key in self._query_cache:
-                result = self._query_cache[cache_key]
-                result.cache_hit = True
-                self._stats.cache_hits += 1
-                return result
-
-            # Execute query
-            cursor = self._connection.cursor()
-
-            if params:
-                # Convert dict params to tuple for positional parameters
-                if isinstance(params, dict):
-                    # For named parameters, use as-is
-                    cursor.execute(query, params)
-                else:
-                    cursor.execute(query, params)
-            else:
-                cursor.execute(query)
-
-            # Get results
+            cursor.execute(query, params if params is not None else ())
             columns = (
-                [description[0] for description in cursor.description]
-                if cursor.description
-                else []
+                [item[0] for item in cursor.description] if cursor.description else []
             )
             rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
-
-            execution_time = time.time() - start_time
-
-            # Update statistics
+            duration = time.perf_counter() - start
+            result = QueryResult(
+                rows=rows,
+                row_count=cursor.rowcount if cursor.rowcount >= 0 else len(rows),
+                execution_time=duration,
+            )
+        finally:
+            cursor.close()
+        if self.config.enable_metrics:
+            self._stats.cache_misses += 1
             self._stats.total_queries += 1
-            self._stats.total_execution_time += execution_time
+            self._stats.total_execution_time += duration
             self._stats.average_execution_time = (
                 self._stats.total_execution_time / self._stats.total_queries
             )
-
-            if execution_time > self.config.slow_query_threshold:
+            if duration > self.config.slow_query_threshold:
                 self._stats.slow_queries += 1
-                self._logger.warning(
-                    f"Slow query detected: {execution_time:.3f}s - {query[:100]}..."
-                )
+        return result
 
-            # Cache result for SELECT queries
-            if query.strip().upper().startswith("SELECT"):
-                result = QueryResult(
-                    rows=rows, row_count=len(rows), execution_time=execution_time
-                )
-                self._query_cache[cache_key] = result
-                self._stats.cache_misses += 1
-            else:
-                # Clear cache for non-SELECT queries
-                self._query_cache.clear()
-                result = QueryResult(
-                    rows=rows, row_count=len(rows), execution_time=execution_time
-                )
-                self._stats.cache_misses += 1
+    def _data_version(self, connection):
+        versions = []
+        for _, schema, _ in connection.execute("PRAGMA database_list"):
+            quoted = '"' + schema.replace('"', '""') + '"'
+            version = connection.execute(f"PRAGMA {quoted}.data_version").fetchone()[0]
+            versions.append((schema, version))
+        return (tuple(versions), connection.total_changes)
 
-            return result
+    def execute_query(self, query, params=None, *, cacheable=False) -> QueryResult:
+        """Execute one statement. Opt in to caching only deterministic SELECTs.
 
-        except sqlite3.Error as e:
-            raise QueryError(f"Query execution failed: {e}")
-
-    def execute_transaction(
-        self, queries: List[Tuple[str, Optional[Dict[str, Any]]]]
-    ) -> List[QueryResult]:
-        """Execute multiple queries in a transaction."""
-        if self._connection is None:
-            raise ConnectionError("Database not connected")
-
-        results = []
-
-        try:
-            # Begin transaction
-            self._connection.execute("BEGIN TRANSACTION")
-
-            for query, params in queries:
-                # Execute query directly in transaction context
-                cursor = self._connection.cursor()
-
-                if params:
-                    cursor.execute(query, params)
+        Cache entries are private snapshots, bounded in count and encoded bytes.
+        External commits invalidate entries through SQLite's data_version pragma.
+        """
+        with self._lock:
+            connection = self._require_connection()
+            key = None
+            try:
+                if (
+                    cacheable
+                    and query.lstrip().upper().startswith("SELECT")
+                    and not connection.in_transaction
+                ):
+                    version = self._data_version(connection)
+                    if version != self._cache_data_version:
+                        self.clear_cache()
+                        self._cache_data_version = version
+                    key = self._cache_key(query, params)
+                    if key is not None:
+                        try:
+                            result = self._query_cache.get(key)
+                        except CacheMissError:
+                            pass
+                        else:
+                            result.cache_hit = True
+                            if self.config.enable_metrics:
+                                self._stats.cache_hits += 1
+                                self._stats.total_queries += 1
+                                self._stats.average_execution_time = (
+                                    self._stats.total_execution_time
+                                    / self._stats.total_queries
+                                )
+                            return result
                 else:
-                    cursor.execute(query)
+                    # Statements may write, change connection state or invoke user
+                    # functions. Avoid guessing at their effects from SQL text.
+                    self.clear_cache()
+                result = self._execute_statement(query, params)
+                if key is not None and version == self._data_version(connection):
+                    try:
+                        self._query_cache.set(key, result)
+                    except CacheFullError:
+                        pass  # Oversized results still belong to the caller.
+                return result
+            except sqlite3.Error as exc:
+                self.clear_cache()
+                raise QueryError(f"Query execution failed: {exc}") from exc
 
-                # Get results
-                columns = (
-                    [description[0] for description in cursor.description]
-                    if cursor.description
-                    else []
+    def execute_transaction(self, queries) -> List[QueryResult]:
+        """Run a batch atomically, using a savepoint inside an existing transaction."""
+        with self._lock:
+            connection = self._require_connection()
+            nested = connection.in_transaction
+            savepoint = "dubchain_batch"
+            self.clear_cache()
+            begun = False
+            try:
+                connection.execute(
+                    f"SAVEPOINT {savepoint}" if nested else "BEGIN TRANSACTION"
                 )
-                rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+                begun = True
 
-                result = QueryResult(
-                    rows=rows,
-                    row_count=len(rows),
-                    execution_time=0.0,  # Don't track time in transaction
+                def authorize(action, *args):
+                    if action in (sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_SAVEPOINT):
+                        return sqlite3.SQLITE_DENY
+                    return sqlite3.SQLITE_OK
+
+                # Batch members must not commit or roll back the enclosing batch.
+                connection.set_authorizer(authorize)
+                try:
+                    results = [
+                        self._execute_statement(query, params)
+                        for query, params in queries
+                    ]
+                finally:
+                    connection.set_authorizer(None)
+                connection.execute(
+                    f"RELEASE SAVEPOINT {savepoint}" if nested else "COMMIT"
                 )
-                results.append(result)
-
-            # Commit transaction
-            self._connection.execute("COMMIT")
-
-        except sqlite3.Error as e:
-            # Rollback on error
-            self._connection.execute("ROLLBACK")
-            raise TransactionError(f"Transaction failed: {e}")
-
-        return results
+                return results
+            except BaseException as exc:
+                connection.set_authorizer(None)
+                if begun and connection.in_transaction:
+                    try:
+                        if nested:
+                            connection.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                            connection.execute(f"RELEASE SAVEPOINT {savepoint}")
+                        else:
+                            connection.rollback()
+                    except sqlite3.Error:
+                        self._logger.exception("Database rollback failed")
+                if isinstance(exc, sqlite3.Error):
+                    raise TransactionError(f"Transaction failed: {exc}") from exc
+                raise
+            finally:
+                self.clear_cache()
 
     def get_stats(self) -> DatabaseStats:
         """Get database statistics."""
@@ -455,6 +537,7 @@ class SQLiteBackend(DatabaseBackend):
                 average_execution_time=self._stats.average_execution_time,
                 active_connections=1 if self._connection else 0,
                 database_size=self._get_database_size(),
+                last_backup=self._stats.last_backup,
             )
 
             return stats
@@ -476,36 +559,46 @@ class SQLiteBackend(DatabaseBackend):
 
     def optimize(self) -> None:
         """Optimize database performance."""
-        if self._connection is None:
-            return
-
-        try:
-            self._connection.execute("PRAGMA optimize")
-            self._connection.execute("VACUUM")
+        with self._lock:
+            connection = self._require_connection()
+            if connection.in_transaction:
+                raise TransactionError("Cannot optimize inside a transaction")
+            try:
+                connection.execute("PRAGMA optimize")
+                connection.execute("VACUUM")
+            except sqlite3.Error as exc:
+                raise DatabaseError(f"Database optimization failed: {exc}") from exc
             self.clear_cache()
-            self._logger.info("Database optimization completed")
-        except sqlite3.Error as e:
-            self._logger.error(f"Database optimization failed: {e}")
 
     def backup(self, backup_path: str) -> None:
         """Create database backup."""
-        if self._connection is None:
-            raise ConnectionError("Database not connected")
-
-        try:
-            # Ensure backup directory exists
+        with self._lock:
+            connection = self._require_connection()
+            if connection.in_transaction:
+                raise TransactionError("Cannot back up an active transaction")
             backup_file = Path(backup_path)
+            source = Path(self.config.database_path)
+            if (
+                str(backup_path) == ":memory:"
+                or backup_file.resolve() == source.resolve()
+                or (
+                    backup_file.exists()
+                    and source.exists()
+                    and backup_file.samefile(source)
+                )
+            ):
+                raise DatabaseError("Backup destination must be a separate file")
             backup_file.parent.mkdir(parents=True, exist_ok=True)
-
-            # Create backup
-            backup_conn = sqlite3.connect(backup_path)
-            self._connection.backup(backup_conn)
-            backup_conn.close()
-
-            self._logger.info(f"Database backup created: {backup_path}")
-
-        except sqlite3.Error as e:
-            raise DatabaseError(f"Backup failed: {e}")
+            backup_conn = None
+            try:
+                backup_conn = sqlite3.connect(str(backup_file))
+                connection.backup(backup_conn)
+                self._stats.last_backup = time.time()
+            except sqlite3.Error as exc:
+                raise DatabaseError(f"Backup failed: {exc}") from exc
+            finally:
+                if backup_conn is not None:
+                    backup_conn.close()
 
     def __enter__(self):
         """Context manager entry."""

@@ -1,5 +1,10 @@
 # Consensus Mechanisms
 
+> 0.3.0 scope: this page contains research designs, illustrative pseudocode or
+> performance targets, not a verified deployment guide. The passing unit gate
+> does not certify these integrations, hardware results or coverage targets.
+> See [verification scope](../testing/README.md) and the current module contracts before use.
+
 This document explains the consensus mechanisms implemented in DubChain and their characteristics.
 
 ## What is Consensus?
@@ -250,5 +255,5 @@ class HybridConsensus:
 
 - [Blockchain Fundamentals](blockchain.md)
 - [Smart Contracts](smart-contracts.md)
-- [Performance Optimization](../../performance/README.md)
-- [Consensus Research](../../research/consensus-algorithms.md)
+- [Performance Optimization](../performance/README.md)
+- [Consensus Research](../research/consensus-algorithms.md)

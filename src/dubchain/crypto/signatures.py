@@ -10,7 +10,7 @@ from typing import Optional, Tuple, Union
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, utils
 from cryptography.hazmat.primitives.serialization import (
     Encoding,
     NoEncryption,
@@ -103,61 +103,7 @@ class PrivateKey:
 
     def _der_to_raw_signature(self, der_signature: bytes) -> Tuple[int, int]:
         """Convert DER-encoded signature to raw (r, s) values."""
-        # Simple DER parsing for ECDSA signatures
-        # Format: 0x30 [length] 0x02 [r_length] [r] 0x02 [s_length] [s]
-
-        if len(der_signature) < 8:
-            raise ValueError("Invalid DER signature")
-
-        # Skip sequence header (0x30)
-        if der_signature[0] != 0x30:
-            raise ValueError("Invalid DER signature format")
-
-        # Get total length
-        total_length = der_signature[1]
-        if total_length & 0x80:  # Long form
-            length_bytes = total_length & 0x7F
-            total_length = int.from_bytes(der_signature[2 : 2 + length_bytes], "big")
-            offset = 2 + length_bytes
-        else:
-            offset = 2
-
-        # Parse r component
-        if der_signature[offset] != 0x02:
-            raise ValueError("Invalid DER signature format")
-
-        r_length = der_signature[offset + 1]
-        if r_length & 0x80:  # Long form
-            r_length_bytes = r_length & 0x7F
-            r_length = int.from_bytes(
-                der_signature[offset + 2 : offset + 2 + r_length_bytes], "big"
-            )
-            r_offset = offset + 2 + r_length_bytes
-        else:
-            r_offset = offset + 2
-
-        r_bytes = der_signature[r_offset : r_offset + r_length]
-        r = int.from_bytes(r_bytes, "big")
-
-        # Parse s component
-        s_offset = r_offset + r_length
-        if der_signature[s_offset] != 0x02:
-            raise ValueError("Invalid DER signature format")
-
-        s_length = der_signature[s_offset + 1]
-        if s_length & 0x80:  # Long form
-            s_length_bytes = s_length & 0x7F
-            s_length = int.from_bytes(
-                der_signature[s_offset + 2 : s_offset + 2 + s_length_bytes], "big"
-            )
-            s_data_offset = s_offset + 2 + s_length_bytes
-        else:
-            s_data_offset = s_offset + 2
-
-        s_bytes = der_signature[s_data_offset : s_data_offset + s_length]
-        s = int.from_bytes(s_bytes, "big")
-
-        return r, s
+        return utils.decode_dss_signature(der_signature)
 
     def __str__(self) -> str:
         return f"PrivateKey('{self.to_hex()[:8]}...')"
@@ -294,37 +240,7 @@ class Signature:
 
     def to_der(self) -> bytes:
         """Convert signature to DER format."""
-        # This is a simplified DER encoding
-        # In practice, you'd use the cryptography library's DER encoding
-        r_bytes = self.r.to_bytes(32, byteorder="big")
-        s_bytes = self.s.to_bytes(32, byteorder="big")
-
-        # Remove leading zeros
-        r_bytes = r_bytes.lstrip(b"\x00")
-        s_bytes = s_bytes.lstrip(b"\x00")
-
-        # Add leading zero if high bit is set
-        if r_bytes[0] & 0x80:
-            r_bytes = b"\x00" + r_bytes
-        if s_bytes[0] & 0x80:
-            s_bytes = b"\x00" + s_bytes
-
-        # DER encoding
-        der = bytearray()
-        der.append(0x30)  # SEQUENCE
-        der.append(4 + len(r_bytes) + len(s_bytes))  # Length
-
-        # r component
-        der.append(0x02)  # INTEGER
-        der.append(len(r_bytes))
-        der.extend(r_bytes)
-
-        # s component
-        der.append(0x02)  # INTEGER
-        der.append(len(s_bytes))
-        der.extend(s_bytes)
-
-        return bytes(der)
+        return utils.encode_dss_signature(self.r, self.s)
 
     def __str__(self) -> str:
         return f"Signature('{self.to_hex()[:16]}...')"
@@ -374,7 +290,7 @@ class ECDSASigner:
         # blockchain implementation. This is intentional to keep the codebase
         # focused on core blockchain concepts rather than complex cryptographic
         # implementations.
-        return None
+        raise NotImplementedError("Public key recovery requires a recovery ID")
 
     @staticmethod
     def sign_transaction(private_key: PrivateKey, transaction_hash: Hash) -> Signature:

@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
-from dubchain.storage.database import IsolationLevel
+from dubchain.storage.database import IsolationLevel, DatabaseConfig, SQLiteBackend
 from dubchain.storage.isolation import (
     DeadlockError,
     DeadlockInfo,
@@ -375,8 +375,7 @@ class TestLockManager:
         lock_manager.release_lock("tx1", "table1")
 
         # The resource should still be in _locks but with an empty list
-        assert "table1" in lock_manager._locks
-        assert len(lock_manager._locks["table1"]) == 0
+        assert lock_manager._locks.get("table1", []) == []
 
     def test_release_all_locks(self, lock_manager):
         """Test releasing all locks for transaction."""
@@ -390,10 +389,9 @@ class TestLockManager:
 
         # Check that tx1 locks are released but tx2 lock remains
         assert "table1" in lock_manager._locks
-        assert "table2" in lock_manager._locks
         assert len(lock_manager._locks["table1"]) == 1
         assert lock_manager._locks["table1"][0].transaction_id == "tx2"
-        assert len(lock_manager._locks["table2"]) == 0
+        assert lock_manager._locks.get("table2", []) == []
 
     def test_get_locks_for_transaction(self, lock_manager):
         """Test getting locks for transaction."""
@@ -471,16 +469,22 @@ class TestTransactionIsolation:
     """Test TransactionIsolation functionality."""
 
     @pytest.fixture
-    def mock_backend(self):
+    def mock_backend(self, tmp_path):
         """Fixture for mock backend."""
-        backend = Mock()
-        backend.execute_query = Mock(return_value="result")
-        return backend
+        with SQLiteBackend(
+            DatabaseConfig(database_path=str(tmp_path / "database.db"))
+        ) as backend:
+            backend.execute_query("CREATE TABLE table1 (value TEXT)")
+            yield backend
 
     @pytest.fixture
     def transaction_isolation(self, mock_backend):
         """Fixture for transaction isolation."""
-        return TransactionIsolation(mock_backend)
+        manager = TransactionIsolation(mock_backend)
+        try:
+            yield manager
+        finally:
+            manager.shutdown()
 
     def test_transaction_isolation_creation(self, transaction_isolation, mock_backend):
         """Test creating transaction isolation."""
@@ -546,8 +550,7 @@ class TestTransactionIsolation:
             transaction_id, "table1", "SELECT * FROM table1"
         )
 
-        assert result == "result"
-        mock_backend.execute_query.assert_called_once_with("SELECT * FROM table1", None)
+        assert result.rows == []
 
         # Check that resource was added to read set
         transaction = transaction_isolation._transactions[transaction_id]
@@ -565,13 +568,13 @@ class TestTransactionIsolation:
         transaction_id = transaction_isolation.begin_transaction()
 
         result = transaction_isolation.write_with_isolation(
-            transaction_id, "table1", "INSERT INTO table1 VALUES (?)", {"value": "test"}
+            transaction_id,
+            "table1",
+            "INSERT INTO table1 VALUES (:value)",
+            {"value": "test"},
         )
 
-        assert result == "result"
-        mock_backend.execute_query.assert_called_once_with(
-            "INSERT INTO table1 VALUES (?)", {"value": "test"}
-        )
+        assert result.row_count == 1
 
         # Check that resource was added to write set
         transaction = transaction_isolation._transactions[transaction_id]

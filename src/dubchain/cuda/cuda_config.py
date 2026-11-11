@@ -52,6 +52,8 @@ class CUDAConfig:
     def __post_init__(self):
         """Apply environment variable overrides."""
         self._apply_environment_overrides()
+        if self.chunk_size <= 0 or self.max_batch_size <= 0:
+            raise ValueError("CUDA chunk and maximum batch sizes must be positive")
     
     def _apply_environment_overrides(self):
         """Apply environment variable overrides."""

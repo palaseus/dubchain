@@ -129,18 +129,9 @@ class BlockValidator:
         """
         start_time = time.time()
 
-        # Check cache first (skip if block can't be serialized)
-        if use_cache:
-            try:
-                block_hash = block.get_hash().to_hex()
-                if block_hash in self._validation_cache:
-                    cached_result, timestamp = self._validation_cache[block_hash]
-                    if time.time() - timestamp < self._cache_ttl:
-                        return cached_result
-            except (OverflowError, ValueError):
-                # Skip caching for blocks that can't be serialized
-                pass
-
+        # Full validation depends on the UTXO set, parent, configuration and
+        # current time. A header hash alone must never authorize a cached result.
+        # Retain the last result for diagnostics, but always revalidate it.
         result = ValidationResult(is_valid=True)
 
         # Calculate block size (skip if block can't be serialized)
@@ -154,7 +145,7 @@ class BlockValidator:
         self._validate_timestamp(block.header, previous_block, result)
         self._validate_size(block, result)
         self._validate_difficulty(block.header, previous_block, result)
-        self._validate_reward(block, previous_block, result)
+        self._validate_reward(block, previous_block, result, utxos or {})
         self._validate_gas(block, result)
         self._validate_transactions(block, utxos or {}, result)
         self._validate_merkle_root(block, result)
@@ -176,6 +167,12 @@ class BlockValidator:
         if use_cache:
             try:
                 block_hash = block.get_hash().to_hex()
+                self._validation_cache = {
+                    key: entry for key, entry in self._validation_cache.items()
+                    if time.time() - entry[1] < self._cache_ttl
+                }
+                if len(self._validation_cache) >= 1024:
+                    self._validation_cache.pop(next(iter(self._validation_cache)))
                 self._validation_cache[block_hash] = (result, time.time())
             except (OverflowError, ValueError):
                 # Skip caching for blocks that can't be serialized
@@ -230,7 +227,8 @@ class BlockValidator:
                 result.is_valid = False
                 result.warnings.append(f"Block interval {time_diff}s is too short")
             elif time_diff < 0:
-                # Block appears to be before previous block - this is unusual but not necessarily invalid
+                result.errors.append(ValidationError.INVALID_TIMESTAMP)
+                result.is_valid = False
                 result.warnings.append(
                     f"Block interval {time_diff}s is negative (block appears before previous block)"
                 )
@@ -308,7 +306,8 @@ class BlockValidator:
                 )
 
     def _validate_reward(
-        self, block: Block, previous_block: Optional[Block], result: ValidationResult
+        self, block: Block, previous_block: Optional[Block], result: ValidationResult,
+        utxos: Optional[Dict[str, UTXO]] = None,
     ) -> None:
         """Validate block reward."""
         # Skip reward validation for empty blocks (already handled by size validation)
@@ -328,7 +327,7 @@ class BlockValidator:
         actual_reward = coinbase_tx.get_total_output_amount()
 
         # Allow some tolerance for transaction fees
-        max_allowed_reward = expected_reward + self._estimate_max_fees(block)
+        max_allowed_reward = expected_reward + max(0, block.get_total_transaction_fees(utxos or {}))
 
         if actual_reward > max_allowed_reward:
             result.errors.append(ValidationError.INVALID_REWARD)
@@ -393,12 +392,10 @@ class BlockValidator:
             result.is_valid = False
             result.warnings.append("First transaction must be coinbase")
 
-        # Validate each transaction
-        for i, tx in enumerate(block.transactions):
-            if not tx.is_valid(utxos):
-                result.errors.append(ValidationError.INVALID_TRANSACTIONS)
-                result.is_valid = False
-                result.warnings.append(f"Transaction {i} is invalid")
+        if not block.validate_transactions(utxos):
+            result.errors.append(ValidationError.INVALID_TRANSACTIONS)
+            result.is_valid = False
+            result.warnings.append("Invalid or conflicting transaction spends")
 
         # Check for duplicate transactions
         tx_hashes = [tx.get_hash() for tx in block.transactions]

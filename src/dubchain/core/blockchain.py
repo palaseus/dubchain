@@ -113,16 +113,17 @@ class Blockchain:
             difficulty=0,  # Genesis block has no difficulty requirement
         )
 
-        self.add_block(genesis_block)
-        self._genesis_created = True
+        if not self.add_block(genesis_block):
+            raise ValueError("Genesis block validation failed")
 
         return genesis_block
 
     def initialize_genesis(self, genesis_block: Block) -> None:
         """Initialize with a genesis block."""
-        self.genesis_block = genesis_block
-        self.state.update_state(genesis_block)
-        self._genesis_created = True
+        if self._genesis_created or self.state.blocks:
+            raise ValueError("Genesis block already created")
+        if genesis_block.header.block_height != 0 or not self.add_block(genesis_block):
+            raise ValueError("Invalid genesis block")
 
     def add_block(self, block: Block) -> bool:
         """
@@ -139,6 +140,14 @@ class Blockchain:
             if not self._validate_block(block):
                 return False
 
+            # Prepare every fallible update before committing chain state.
+            updated_utxos = self._utxos_after_block(block, self.state.utxos)
+            block_tx_hashes = {tx.get_hash() for tx in block.transactions}
+            pending = [
+                tx for tx in self.state.pending_transactions
+                if tx.get_hash() not in block_tx_hashes and tx.is_valid(updated_utxos)
+            ]
+
             # Add the block
             self.state.blocks.append(block)
             self.state.block_height = block.header.block_height
@@ -146,10 +155,13 @@ class Blockchain:
             self.state.last_block_time = block.header.timestamp
 
             # Update UTXO set
-            self._update_utxo_set(block)
+            self.state.utxos = updated_utxos
 
             # Remove pending transactions that are now in the block
-            self._remove_pending_transactions(block)
+            self.state.pending_transactions = pending
+            if block.header.block_height == 0:
+                self.genesis_block = block
+                self._genesis_created = True
 
             return True
 
@@ -179,13 +191,15 @@ class Blockchain:
 
     def _update_utxo_set(self, block: Block) -> None:
         """Update the UTXO set with transactions from a block."""
-        # Remove consumed UTXOs
-        for tx in block.get_regular_transactions():
-            for utxo_key in tx.get_utxos_consumed():
-                self.state.remove_utxo(utxo_key)
+        self.state.utxos = self._utxos_after_block(block, self.state.utxos)
 
-        # Add new UTXOs
+    @staticmethod
+    def _utxos_after_block(block: Block, utxos: Dict[str, UTXO]) -> Dict[str, UTXO]:
+        """Apply transactions in order so spent outputs are never resurrected."""
+        updated = dict(utxos)
         for tx in block.transactions:
+            for utxo_key in tx.get_utxos_consumed():
+                del updated[utxo_key]
             for utxo in tx.get_utxos_created():
                 utxo_with_height = UTXO(
                     tx_hash=utxo.tx_hash,
@@ -197,7 +211,8 @@ class Blockchain:
                     data=utxo.data,
                     block_height=block.header.block_height,
                 )
-                self.state.add_utxo(utxo_with_height)
+                updated[utxo_with_height.get_key()] = utxo_with_height
+        return updated
 
     def _remove_pending_transactions(self, block: Block) -> None:
         """Remove transactions from pending list that are now in a block."""
@@ -221,7 +236,11 @@ class Blockchain:
         """
         try:
             # Validate transaction
-            if not transaction.is_valid(self.state.utxos):
+            if not self.validate_transaction(transaction):
+                return False
+
+            consumed = set(transaction.get_utxos_consumed())
+            if any(consumed.intersection(tx.get_utxos_consumed()) for tx in self.state.pending_transactions):
                 return False
 
             # Check if transaction already exists
@@ -255,13 +274,43 @@ class Blockchain:
                 raise ValueError("No blocks in chain. Create genesis block first.")
 
             # Get pending transactions
-            pending_txs = self.state.pending_transactions[:max_transactions]
+            if max_transactions < 0:
+                raise ValueError("Maximum transaction count must be non-negative")
+            pending_txs = []
+            available = dict(self.state.utxos)
+            fees = 0
+            height = self.state.block_height + 1
+            block_reward = self._calculate_block_reward()
+            coinbase_template = Transaction.create_coinbase(miner_address, block_reward, height)
+            template = Block.create_block(
+                [coinbase_template], self.state.blocks[-1], difficulty=0,
+                gas_limit=self.config.max_gas_per_block,
+            )
+            block_size = len(template.to_bytes())
+            gas_used = coinbase_template.gas_limit
+            transaction_limit = min(max_transactions, self.config.max_transactions_per_block - 1)
+            for tx in self.state.pending_transactions:
+                if len(pending_txs) >= transaction_limit:
+                    break
+                if tx.transaction_type == TransactionType.COINBASE or not tx.is_valid(available):
+                    continue
+                tx_size = 4 + len(tx.to_bytes())
+                if gas_used + tx.gas_limit > self.config.max_gas_per_block:
+                    continue
+                if block_size + tx_size > self.config.max_block_size:
+                    continue
+                pending_txs.append(tx)
+                block_size += tx_size
+                gas_used += tx.gas_limit
+                fees += tx.get_fee(available)
+                for key in tx.get_utxos_consumed():
+                    del available[key]
+                available.update({utxo.get_key(): utxo for utxo in tx.get_utxos_created()})
 
             # Create coinbase transaction
-            block_reward = self._calculate_block_reward()
             coinbase_tx = Transaction.create_coinbase(
                 recipient_address=miner_address,
-                amount=block_reward,
+                amount=block_reward + fees,
                 block_height=self.state.block_height + 1,
             )
 
@@ -274,6 +323,7 @@ class Blockchain:
                 transactions=all_transactions,
                 previous_block=previous_block,
                 utxos=self.state.utxos,
+                previous_blocks=self.state.blocks,
             )
 
             if mined_block:
@@ -291,7 +341,7 @@ class Blockchain:
         """Calculate the block reward for the current height."""
         # Simple halving every 210,000 blocks (like Bitcoin)
         halving_interval = 210000
-        halvings = self.state.block_height // halving_interval
+        halvings = (self.state.block_height + 1) // halving_interval
 
         if halvings >= 64:  # After 64 halvings, reward becomes 0
             return 0
@@ -408,7 +458,10 @@ class Blockchain:
     def validate_chain(self) -> bool:
         """Validate the entire blockchain."""
         try:
+            replay = Blockchain(self.config)
             for i, block in enumerate(self.state.blocks):
+                if not replay.add_block(block):
+                    return False
                 # Check block structure
                 if not block._verify_merkle_root():
                     return False
@@ -502,8 +555,7 @@ class Blockchain:
 
     def process_transaction(self, transaction: Transaction) -> bool:
         """Process a transaction."""
-        if self.validate_transaction(transaction):
-            self.state.add_pending_transaction(transaction)
+        if self.add_transaction(transaction):
             return True
         else:
             from ..errors.exceptions import ValidationError
@@ -512,8 +564,11 @@ class Blockchain:
 
     def validate_transaction(self, transaction: Transaction) -> bool:
         """Validate a transaction."""
-        # Basic validation - check if transaction is valid
-        return transaction is not None and hasattr(transaction, "transaction_id")
+        return (
+            isinstance(transaction, Transaction)
+            and transaction.transaction_type != TransactionType.COINBASE
+            and transaction.is_valid(self.state.utxos)
+        )
 
     def __str__(self) -> str:
         return f"Blockchain(height={self.state.block_height}, blocks={len(self.state.blocks)})"

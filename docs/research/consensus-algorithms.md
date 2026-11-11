@@ -1,5 +1,10 @@
 # Consensus Algorithms in Distributed Blockchain Systems: A Comprehensive Analysis
 
+> 0.3.0 scope: this page contains research designs, illustrative pseudocode or
+> performance targets, not a verified deployment guide. The passing unit gate
+> does not certify these integrations, hardware results or coverage targets.
+> See [verification scope](../testing/README.md) and the current module contracts before use.
+
 ## Abstract
 
 This paper presents a comprehensive analysis of consensus algorithms implemented in the DubChain blockchain platform. We examine the theoretical foundations, security properties, performance characteristics, and practical implementations of four distinct consensus mechanisms: Proof of Stake (PoS), Delegated Proof of Stake (DPoS), Practical Byzantine Fault Tolerance (PBFT), and Hybrid Consensus. Our analysis reveals the fundamental trade-offs between security, performance, and decentralization in distributed consensus systems, providing insights for both academic research and practical blockchain development.

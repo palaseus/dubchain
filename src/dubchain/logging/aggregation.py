@@ -265,12 +265,14 @@ class LogAggregator:
         # Background thread for flushing
         self._flush_thread = None
         self._running = False
+        self._stop_event = threading.Event()
 
         self._start_flush_thread()
 
     def _start_flush_thread(self) -> None:
         """Start background flush thread."""
         self._running = True
+        self._stop_event.clear()
         self._flush_thread = threading.Thread(target=self._flush_worker, daemon=True)
         self._flush_thread.start()
 
@@ -278,7 +280,8 @@ class LogAggregator:
         """Background worker for flushing logs."""
         while self._running:
             try:
-                time.sleep(self.flush_interval)
+                if self._stop_event.wait(self.flush_interval):
+                    break
 
                 if not self._running:
                     break
@@ -375,21 +378,16 @@ class LogAggregator:
             }
 
     def shutdown(self) -> None:
-        """Shutdown aggregator."""
+        """Stop the worker before flushing and closing its forwarders."""
+        self._running = False
+        self._stop_event.set()
+        if self._flush_thread and self._flush_thread is not threading.current_thread():
+            self._flush_thread.join(timeout=5.0)
         with self._lock:
-            self._running = False
-
-            # Flush remaining logs
             self._flush_buffer()
-
-            # Close forwarders
             for forwarder in self.forwarders:
                 if hasattr(forwarder, "close"):
                     forwarder.close()
-
-            # Wait for flush thread
-            if self._flush_thread and self._flush_thread.is_alive():
-                self._flush_thread.join(timeout=5.0)
 
 
 class DistributedAggregator:
@@ -411,12 +409,14 @@ class DistributedAggregator:
         # Background thread for synchronization
         self._sync_thread = None
         self._running = False
+        self._stop_event = threading.Event()
 
         self._start_sync_thread()
 
     def _start_sync_thread(self) -> None:
         """Start background sync thread."""
         self._running = True
+        self._stop_event.clear()
         self._sync_thread = threading.Thread(target=self._sync_worker, daemon=True)
         self._sync_thread.start()
 
@@ -424,7 +424,8 @@ class DistributedAggregator:
         """Background worker for synchronization."""
         while self._running:
             try:
-                time.sleep(self.sync_interval)
+                if self._stop_event.wait(self.sync_interval):
+                    break
 
                 if not self._running:
                     break
@@ -477,17 +478,14 @@ class DistributedAggregator:
             return status
 
     def shutdown(self) -> None:
-        """Shutdown distributed aggregator."""
+        """Wake the sync worker and join it without holding its lock."""
+        self._running = False
+        self._stop_event.set()
+        if self._sync_thread and self._sync_thread is not threading.current_thread():
+            self._sync_thread.join(timeout=5.0)
         with self._lock:
-            self._running = False
-
-            # Shutdown all aggregators
             for aggregator in self.aggregators:
                 aggregator.shutdown()
-
-            # Wait for sync thread
-            if self._sync_thread and self._sync_thread.is_alive():
-                self._sync_thread.join(timeout=5.0)
 
 
 class LogCollector:

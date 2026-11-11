@@ -1,5 +1,10 @@
 # Virtual Machine
 
+> 0.3.0 scope: this page contains research designs, illustrative pseudocode or
+> performance targets, not a verified deployment guide. The passing unit gate
+> does not certify these integrations, hardware results or coverage targets.
+> See [verification scope](../testing/README.md) and the current module contracts before use.
+
 This document explains the virtual machine implementation in DubChain for smart contract execution.
 
 ## Overview

@@ -4,11 +4,59 @@ This module provides persistent storage capabilities for the DubChain blockchain
 including database backends, indexing, migrations, and backup/recovery systems.
 """
 
-from .backup import BackupConfig, BackupError, BackupManager
-from .database import DatabaseBackend, DatabaseConfig, DatabaseError
-from .indexing import IndexConfig, IndexManager, IndexType
-from .isolation import IsolationLevel, TransactionIsolation
-from .migrations import Migration, MigrationError, MigrationManager
+from .backup import (
+    BackupConfig,
+    BackupError,
+    BackupManager,
+    FileBackupManager,
+    BackupInfo,
+    BackupType,
+    BackupStatus,
+    BackupCompressor,
+    BackupEncryptor,
+    BackupValidator,
+    BackupNotFoundError,
+    BackupCorruptionError,
+    RecoveryError,
+    RecoveryPlan,
+)
+from .database import DatabaseBackend, DatabaseConfig, DatabaseError, SQLiteBackend
+from .indexing import (
+    BTreeIndex,
+    HashIndex,
+    Index,
+    IndexConfig,
+    IndexDefinition,
+    IndexError,
+    IndexManager,
+    IndexManagerConfig,
+    IndexNotFoundError,
+    IndexStats,
+    IndexType,
+)
+from .isolation import (
+    IsolationLevel,
+    TransactionIsolation,
+    IsolationConfig,
+    IsolationError,
+    TransactionConflictError,
+    TransactionTimeoutError,
+    DeadlockError,
+    DeadlockInfo,
+    LockManager,
+    LockType,
+    LockMode,
+    TransactionState,
+)
+from .migrations import (
+    Migration,
+    MigrationError,
+    MigrationManager,
+    MigrationExecutor,
+    MigrationPlan,
+    MigrationRecord,
+    MigrationStatus,
+)
 
 # CUDA-accelerated storage imports
 from .cuda_storage import (
@@ -21,17 +69,51 @@ __all__ = [
     "DatabaseBackend",
     "DatabaseConfig",
     "DatabaseError",
+    "SQLiteBackend",
+    "Index",
+    "IndexError",
+    "IndexNotFoundError",
+    "BTreeIndex",
+    "HashIndex",
+    "IndexDefinition",
+    "IndexStats",
+    "IndexManagerConfig",
     "IndexManager",
     "IndexType",
     "IndexConfig",
     "MigrationManager",
     "Migration",
     "MigrationError",
+    "MigrationExecutor",
+    "MigrationPlan",
+    "MigrationRecord",
+    "MigrationStatus",
     "BackupManager",
     "BackupConfig",
     "BackupError",
+    "FileBackupManager",
+    "BackupInfo",
+    "BackupType",
+    "BackupStatus",
+    "BackupCompressor",
+    "BackupEncryptor",
+    "BackupValidator",
+    "BackupNotFoundError",
+    "BackupCorruptionError",
+    "RecoveryError",
+    "RecoveryPlan",
     "TransactionIsolation",
     "IsolationLevel",
+    "IsolationConfig",
+    "IsolationError",
+    "TransactionConflictError",
+    "TransactionTimeoutError",
+    "DeadlockError",
+    "DeadlockInfo",
+    "LockManager",
+    "LockType",
+    "LockMode",
+    "TransactionState",
     # CUDA Storage
     "CUDAStorageAccelerator",
     "CUDAStorageConfig",

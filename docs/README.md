@@ -1,49 +1,41 @@
-# DubChain Documentation
+# DubChain documentation
 
-This directory contains comprehensive, scientific, and in-depth documentation for the DubChain blockchain research and educational project. Our documentation is designed for researchers, educators, and developers who want to understand and experiment with cutting-edge blockchain technologies.
+These guides describe the 0.3.0 implementation. Start with runnable examples and
+module contracts; conceptual articles discuss research designs and may use
+pseudocode. A module's presence does not establish a deployed or secure service.
 
-## Documentation Structure
+## Setup and verification
 
-### Scientific Architecture Documentation
-- [**Scientific Overview**](architecture/scientific-overview.md) - Comprehensive scientific analysis of DubChain's architecture
-- [**Architecture Overview**](architecture/README.md) - High-level system architecture and design principles
-- [**Performance Analysis**](performance/README.md) - Detailed performance benchmarking and optimization studies
+- [Installation and optional dependencies](installation/README.md)
+- [Quick start](quickstart/README.md)
+- [Testing and CI](testing/README.md)
+- [Contributing](contributing/README.md)
+- [Configuration](configuration/README.md)
 
-### Core Module Documentation
-- [**Consensus Mechanisms**](modules/consensus/README.md) - Deep technical analysis of PoS, DPoS, PBFT, and hybrid consensus
-- [**Module Overview**](modules/README.md) - Comprehensive module documentation and interaction patterns
-- [**API Reference**](api/README.md) - Complete API documentation for all modules
+## Implementation contracts
 
-### Research and Academic Content
-- [**Consensus Algorithms Research**](research/consensus-algorithms.md) - Academic paper on consensus mechanisms
-- [**Research Papers**](research/README.md) - Academic papers and research findings
-- [**Advanced Tutorials**](tutorials/advanced-consensus.md) - In-depth technical tutorials
+- [Module index](modules/README.md)
+- [Core validation, cryptography and wallet compatibility](modules/core_wallet.md)
+- [Caches](modules/cache.md)
+- [SQLite, indexing, migrations, isolation and backup](modules/storage/README.md)
+- [Peer transport, connections, gossip and signed channel updates](modules/network_channels.md)
+- [Networking usage](features/networking.md)
+- [Local state channels](state_channels/README.md)
+- [API and source index](api/README.md)
 
-### Practical Guides
-- [**Installation Guide**](installation/README.md) - Comprehensive setup and installation instructions
-- [**Quick Start Guide**](quickstart/README.md) - Getting started with DubChain
-- [**Contributing Guide**](contributing/README.md) - How to contribute to the project
+## Research and performance
 
-## Getting Started
+- [Architecture overview](architecture/README.md)
+- [Scientific architecture discussion](architecture/scientific-overview.md)
+- [Consensus research](research/consensus-algorithms.md)
+- [Consensus modules](modules/consensus/README.md)
+- [Bridge research](features/bridge.md)
+- [Sharding research](features/sharding.md)
+- [VM research](features/vm.md)
+- [Governance research](governance/README.md)
+- [Performance measurement](performance/README.md)
+- [Bounded benchmarking](performance/BENCHMARKING.md)
 
-1. Start with the [Architecture Overview](architecture/README.md) to understand the system design
-2. Follow the [Installation Guide](installation/README.md) to set up your environment
-3. Use the [Quick Start Guide](quickstart/README.md) to run your first examples
-4. Explore specific modules based on your interests
-
-## Documentation Standards
-
-All documentation follows these principles:
-- **Clarity**: Clear, concise explanations suitable for educational purposes
-- **Completeness**: Comprehensive coverage of all features and APIs
-- **Examples**: Practical code examples and use cases
-- **Research Focus**: Emphasis on educational value and research applications
-- **Modularity**: Self-contained sections that can be read independently
-
-## Contributing to Documentation
-
-Documentation contributions are welcome! Please see the [Contributing Guide](contributing/README.md) for guidelines on:
-- Writing style and format
-- Code example standards
-- Review process
-- Documentation maintenance
+Known integration limits are described with their module contracts and in the
+[root README](../README.md). Unit results do not certify API servers, on-chain
+settlement, live bridge operation, distributed interoperability or GPU hardware.

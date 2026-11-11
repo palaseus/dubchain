@@ -10,6 +10,8 @@ This module provides comprehensive anomaly detection for Byzantine behavior incl
 - Byzantine behavior classification
 """
 
+from __future__ import annotations
+
 import asyncio
 import numpy as np
 import pandas as pd
@@ -94,10 +96,12 @@ class AnomalyDetectionResult:
     timestamp: float = field(default_factory=time.time)
 
 
-class Autoencoder(nn.Module):
+class Autoencoder(nn.Module if TORCH_AVAILABLE else object):
     """Autoencoder for reconstruction-based anomaly detection."""
     
     def __init__(self, input_dim: int, hidden_dim: int, latent_dim: int):
+        if not TORCH_AVAILABLE:
+            raise ImportError("Install the neural ML dependencies to use Autoencoder")
         super(Autoencoder, self).__init__()
         self.input_dim = input_dim
         self.hidden_dim = hidden_dim
@@ -134,10 +138,12 @@ class Autoencoder(nn.Module):
         return self.decoder(z)
 
 
-class LSTMAnomalyDetector(nn.Module):
+class LSTMAnomalyDetector(nn.Module if TORCH_AVAILABLE else object):
     """LSTM-based sequence anomaly detector."""
     
     def __init__(self, input_dim: int, hidden_dim: int, num_layers: int, sequence_length: int):
+        if not TORCH_AVAILABLE:
+            raise ImportError("Install the neural ML dependencies to use LSTMAnomalyDetector")
         super(LSTMAnomalyDetector, self).__init__()
         self.input_dim = input_dim
         self.hidden_dim = hidden_dim

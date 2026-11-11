@@ -9,6 +9,8 @@ This module provides CUDA-specific hardware acceleration including:
 """
 
 import time
+
+from ..crypto.verification import hash_bytes, verify_signature_bytes
 import threading
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
@@ -34,6 +36,7 @@ except ImportError:
 
 from .base import (
     HardwareAccelerator,
+    AccelerationResult,
     AccelerationConfig,
     AccelerationStatus,
     PerformanceMetrics,
@@ -302,7 +305,6 @@ class CUDAAccelerator(HardwareAccelerator):
     
     def execute_operation(self, operation: str, data: Dict[str, Any]) -> 'AccelerationResult':
         """Execute an operation with given data."""
-        from ..performance.metrics import AccelerationResult
         
         if not self.is_available():
             return AccelerationResult(
@@ -310,7 +312,7 @@ class CUDAAccelerator(HardwareAccelerator):
                 execution_time=0,
                 throughput=0,
                 data=None,
-                error="CUDA not available"
+                error_message="CUDA not available"
             )
         
         start_time = time.time()
@@ -351,7 +353,7 @@ class CUDAAccelerator(HardwareAccelerator):
                 execution_time=execution_time,
                 throughput=0,
                 data=None,
-                error=str(e)
+                error_message=str(e)
             )
     
     def hash_batch(self, data: List[bytes], algorithm: str = "sha256") -> List[bytes]:
@@ -361,7 +363,7 @@ class CUDAAccelerator(HardwareAccelerator):
         
         start_time = time.time()
         try:
-            results = self.batch_processor.process_batch(data)
+            results = [hash_bytes(item, algorithm) for item in data]
             duration_ms = (time.time() - start_time) * 1000
             self._record_operation(duration_ms, True)
             return results
@@ -371,30 +373,16 @@ class CUDAAccelerator(HardwareAccelerator):
             ErrorHandler.handle_error(e, "CUDA hash batch")
             raise
     
-    def verify_signatures_batch(self, signatures: List[bytes], messages: List[bytes]) -> List[bool]:
-        """Verify batch of signatures using CUDA."""
-        if not self.is_available():
-            raise RuntimeError("CUDA accelerator not available")
-        
-        start_time = time.time()
-        try:
-            # This is a simplified example - real implementation would use
-            # actual signature verification algorithms
-            results = []
-            for sig, msg in zip(signatures, messages):
-                # Placeholder verification logic
-                result = len(sig) > 0 and len(msg) > 0
-                results.append(result)
-            
-            duration_ms = (time.time() - start_time) * 1000
-            self._record_operation(duration_ms, True)
-            return results
-            
-        except Exception as e:
-            duration_ms = (time.time() - start_time) * 1000
-            self._record_operation(duration_ms, False)
-            ErrorHandler.handle_error(e, "CUDA signature verification")
-            raise
+    def verify_signatures_batch(self, signatures: List[bytes], messages: List[bytes], public_keys: Optional[List[bytes]] = None) -> List[bool]:
+        """Verify signatures against explicit keys; absent keys cannot authenticate."""
+        if len(signatures) != len(messages):
+            raise ValueError("Signature and message counts must match")
+        if public_keys is None:
+            return [False] * len(signatures)
+        if len(public_keys) != len(signatures):
+            raise ValueError("Public key count must match signature count")
+        return [verify_signature_bytes(msg, sig, key)
+                for sig, msg, key in zip(signatures, messages, public_keys)]
     
     def get_performance_stats(self) -> Dict[str, Any]:
         """Get CUDA performance statistics."""
